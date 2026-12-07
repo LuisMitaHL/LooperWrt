@@ -1,0 +1,66 @@
+From 7dbec475fa4c8f37046d6ee32954637ed87a78b6 Mon Sep 17 00:00:00 2001
+From: Felix Fietkau <nbd@nbd.name>
+Date: Tue, 24 Nov 2026 09:42:55 +0100
+Subject: [PATCH] wifi: mt76: report an MCU command whose outcome is unknown
+
+A command that an MCU reset keeps from the firmware is not applied. A
+command whose answer does not come may have run or not. In both cases
+the firmware state that the command was to set is not known to hold.
+Only the driver knows how to restore it.
+
+Add an optional op that the core calls for such a command, unless the
+command is marked as a read. The core calls it after the response
+parser, with the MCU mutex held. An answer with an error status does
+not reach the op, and neither does a host error before the send. The
+firmware state is known in both cases.
+
+Link: https://patch.msgid.link/20261124084309.1981968-6-nbd@nbd.name
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ mcu.c  | 6 ++++++
+ mt76.h | 1 +
+ 2 files changed, 7 insertions(+)
+
+diff --git a/mcu.c b/mcu.c
+index 61b8ced..4f3471b 100644
+--- a/mcu.c
++++ b/mcu.c
+@@ -78,6 +78,7 @@ int mt76_mcu_skb_send_and_get_msg(struct mt76_dev *dev, struct sk_buff *skb,
+ 	unsigned int retry = 0;
+ 	struct sk_buff *orig_skb = NULL;
+ 	unsigned long expires;
++	bool lost = false;
+ 	int ret, seq;
+ 
+ 	cmd &= ~MT76_MCU_CMD_READ;
+@@ -125,6 +126,7 @@ retry:
+ 
+ 	do {
+ 		skb = mt76_mcu_get_response(dev, expires);
++		lost = !skb;
+ 		if (!skb && read &&
+ 		    !test_bit(MT76_MCU_RESET, &dev->phy.state) &&
+ 		    orig_skb && retry++ < dev->mcu_ops->max_retry) {
+@@ -143,6 +145,10 @@ retry:
+ 
+ 
+ out:
++	if (!read && (lost || ret == -ESHUTDOWN) &&
++	    dev->mcu_ops->mcu_cmd_lost)
++		dev->mcu_ops->mcu_cmd_lost(dev, cmd);
++
+ 	dev_kfree_skb(orig_skb);
+ 	mutex_unlock(&dev->mcu.mutex);
+ 
+diff --git a/mt76.h b/mt76.h
+index 97093e3..0196928 100644
+--- a/mt76.h
++++ b/mt76.h
+@@ -297,6 +297,7 @@ struct mt76_mcu_ops {
+ 				int cmd, int *seq);
+ 	int (*mcu_parse_response)(struct mt76_dev *dev, int cmd,
+ 				  struct sk_buff *skb, int seq);
++	void (*mcu_cmd_lost)(struct mt76_dev *dev, int cmd);
+ 	u32 (*mcu_rr)(struct mt76_dev *dev, u32 offset);
+ 	void (*mcu_wr)(struct mt76_dev *dev, u32 offset, u32 val);
+ 	int (*mcu_wr_rp)(struct mt76_dev *dev, u32 base,

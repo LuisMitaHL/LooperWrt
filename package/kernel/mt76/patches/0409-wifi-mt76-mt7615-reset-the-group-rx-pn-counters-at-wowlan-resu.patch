@@ -1,0 +1,135 @@
+From 4863cc89209cbab91a0df22a7cb36c48c1e0a2c2 Mon Sep 17 00:00:00 2001
+From: Felix Fietkau <nbd@nbd.name>
+Date: Thu, 26 Nov 2026 19:23:18 +0100
+Subject: [PATCH] wifi: mt76: mt7615: reset the group RX PN counters at WoWLAN
+ resume
+
+With GTK rekey offload, the firmware can renew the GTK during WoWLAN
+suspend without reporting it. If the new key reuses a key id whose
+counters hold the PN of an earlier key, its frames read as replays after
+resume.
+
+At resume, zero the group counters of an interface that gave rekey data
+to the firmware. Where the link held a group key with a PN check, also
+check key ids 1 to 3, since the new key can use any of them. Forget the
+key ids at the end of an association, so that a reassociation without
+such a key arms no check. After resume, a replay with a nonzero PN
+passes until the first genuine frame of its key id and TID.
+
+Fixes: b47e21e75c80 ("mt76: mt7615: add gtk rekey offload support")
+Link: https://patch.msgid.link/20261126182325.2516607-9-nbd@nbd.name
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ mt76.h          | 10 ++++++++++
+ mt7615/main.c   | 28 +++++++++++++++++++++++-----
+ mt7615/mt7615.h |  1 +
+ 3 files changed, 34 insertions(+), 5 deletions(-)
+
+diff --git a/mt76.h b/mt76.h
+index 4c30ef0..27a56ee 100644
+--- a/mt76.h
++++ b/mt76.h
+@@ -1634,6 +1634,16 @@ mt76_rx_group_wcid(struct mt76_wcid *wcid)
+ 	return wcid;
+ }
+ 
++static inline void
++mt76_rx_group_pn_reset(struct mt76_rx_group_pn *group_pn)
++{
++	memset(group_pn->pn, 0, sizeof(group_pn->pn));
++
++	/* the firmware can renew the GTK in suspend under another key id */
++	if (group_pn->key_mask)
++		group_pn->key_mask |= GENMASK(3, 1);
++}
++
+ void mt76_wcid_key_setup(struct mt76_dev *dev, struct mt76_wcid *wcid,
+ 			 struct ieee80211_key_conf *key);
+ 
+diff --git a/mt7615/main.c b/mt7615/main.c
+index 4369b71..7de072a 100644
+--- a/mt7615/main.c
++++ b/mt7615/main.c
+@@ -599,6 +599,7 @@ static void mt7615_bss_info_changed(struct ieee80211_hw *hw,
+ 				    struct ieee80211_bss_conf *info,
+ 				    u64 changed)
+ {
++	struct mt7615_vif *mvif = (struct mt7615_vif *)vif->drv_priv;
+ 	struct mt7615_dev *dev = mt7615_hw_dev(hw);
+ 	struct mt7615_phy *phy = mt7615_hw_phy(hw);
+ 
+@@ -636,15 +637,17 @@ static void mt7615_bss_info_changed(struct ieee80211_hw *hw,
+ 		mt76_connac_mcu_set_vif_ps(&dev->mt76, vif);
+ 
+ 	if ((changed & BSS_CHANGED_ARP_FILTER) &&
+-	    mt7615_firmware_offload(dev)) {
+-		struct mt7615_vif *mvif = (struct mt7615_vif *)vif->drv_priv;
+-
++	    mt7615_firmware_offload(dev))
+ 		mt76_connac_mcu_update_arp_filter(&dev->mt76, &mvif->mt76,
+ 						  info);
+-	}
+ 
+-	if (changed & BSS_CHANGED_ASSOC)
++	if (changed & BSS_CHANGED_ASSOC) {
+ 		mt7615_mac_set_beacon_filter(phy, vif, vif->cfg.assoc);
++		if (!vif->cfg.assoc) {
++			mvif->gtk_rekey_offload = false;
++			mvif->mt76.rx_group_pn.key_mask = 0;
++		}
++	}
+ 
+ 	if (changed & BSS_CHANGED_MU_GROUPS)
+ 		 mt7615_update_mu_group(hw, vif, info);
+@@ -1293,6 +1296,15 @@ static int mt7615_suspend(struct ieee80211_hw *hw,
+ 	return err;
+ }
+ 
++static void
++mt7615_rx_group_pn_reset_iter(void *priv, u8 *mac, struct ieee80211_vif *vif)
++{
++	struct mt7615_vif *mvif = (struct mt7615_vif *)vif->drv_priv;
++
++	if (mvif->gtk_rekey_offload)
++		mt76_rx_group_pn_reset(&mvif->mt76.rx_group_pn);
++}
++
+ static int mt7615_resume(struct ieee80211_hw *hw)
+ {
+ 	struct mt7615_phy *phy = mt7615_hw_phy(hw);
+@@ -1316,6 +1328,10 @@ static int mt7615_resume(struct ieee80211_hw *hw)
+ 	}
+ 
+ 	clear_bit(MT76_STATE_SUSPEND, &phy->mt76->state);
++	ieee80211_iterate_active_interfaces(hw,
++					    IEEE80211_IFACE_ITER_RESUME_ALL,
++					    mt7615_rx_group_pn_reset_iter,
++					    NULL);
+ 	ieee80211_iterate_active_interfaces(hw,
+ 					    IEEE80211_IFACE_ITER_RESUME_ALL,
+ 					    mt76_connac_mcu_set_suspend_iter,
+@@ -1341,10 +1357,12 @@ static void mt7615_set_rekey_data(struct ieee80211_hw *hw,
+ 				  struct ieee80211_vif *vif,
+ 				  struct cfg80211_gtk_rekey_data *data)
+ {
++	struct mt7615_vif *mvif = (struct mt7615_vif *)vif->drv_priv;
+ 	struct mt7615_dev *dev = mt7615_hw_dev(hw);
+ 
+ 	mt7615_mutex_acquire(dev);
+ 	mt76_connac_mcu_update_gtk_rekey(hw, vif, data);
++	mvif->gtk_rekey_offload = true;
+ 	mt7615_mutex_release(dev);
+ }
+ #endif /* CONFIG_PM */
+diff --git a/mt7615/mt7615.h b/mt7615/mt7615.h
+index ac63a4f..acbf47a 100644
+--- a/mt7615/mt7615.h
++++ b/mt7615/mt7615.h
+@@ -142,6 +142,7 @@ struct mt7615_vif {
+ 	struct mt76_vif_link mt76; /* must be first */
+ 	struct mt7615_sta sta;
+ 	bool sta_added;
++	bool gtk_rekey_offload;
+ };
+ 
+ struct mib_stats {
