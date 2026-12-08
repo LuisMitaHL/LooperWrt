@@ -1,0 +1,147 @@
+From 9ef35e091f8e8c312006b8b50ad783decee267b9 Mon Sep 17 00:00:00 2001
+From: Ryan Brue <ryanbrue.dev@gmail.com>
+Date: Mon, 30 Nov 2026 11:34:14 -0600
+Subject: [PATCH] wifi: mt76: mt7615: keep the other-BSS beacon drop in
+ rxfilter
+
+mt7615_mac_set_beacon_filter() sets MT_WF_RFCR_DROP_OTHER_BEACON in the
+RX filter register when a station interface associates, but not in
+phy->rxfilter. mt7615_configure_filter() writes phy->rxfilter to the same
+register as a whole, so the next filter update clears the bit again.
+mac80211 calls configure_filter right after association (the interface
+joins its IPv6 multicast groups), so in practice the drop is never in
+effect, and every beacon from every network on the channel goes to the
+host.
+
+Since commit 7124198ab1a4 ("mt76: mt7615: enable beacon filtering by
+default for offload fw"), mt7615_configure_filter() keeps the bit as
+phy->rxfilter has it, but nothing ever put it there.
+
+Set and clear the bit in phy->rxfilter as well, including where a
+beaconing interface comes up. With the bit now kept, set it only while
+a station interface of the phy is associated, so a disconnected station
+does not keep dropping beacons, and clear it while mac80211 asks for
+other BSSs' frames (FIF_OTHER_BSS or FIF_BCN_PRBRESP_PROMISC), as it
+does for a monitor interface.
+
+On an MT7663 SDIO module (mt7663s) associated in a busy 2.4 GHz band,
+MT_WF_RFCR read back 0x001ce302 (bit 11 clear) and mac80211 processed
+about 300 beacons a second. With the bit kept, that falls to the
+associated AP's, and the SDIO host's interrupt rate when idle from
+about 6200 to 3600 a second.
+
+Fixes: 83b9f42aea98 ("mt76: mt7615: enable beacon hw filter for runtime-pm")
+Signed-off-by: Ryan Brue <ryanbrue.dev@gmail.com>
+Link: https://patch.msgid.link/20261130-rbrue-sheldon-upstreaming-mt76-sdio-idle-v1-2-a3eab86bbd8c@gmail.com
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ mt7615/mac.c    | 31 +++++++++++++++++++++++++------
+ mt7615/main.c   |  6 ++++--
+ mt7615/mt7615.h |  3 +--
+ 3 files changed, 30 insertions(+), 10 deletions(-)
+
+diff --git a/mt7615/mac.c b/mt7615/mac.c
+index 5fc6ffcd..96192cfe 100644
+--- a/mt7615/mac.c
++++ b/mt7615/mac.c
+@@ -2278,12 +2278,21 @@ stop:
+ 	return 0;
+ }
+ 
++static void
++mt7615_mac_sta_assoc_iter(void *priv, u8 *mac, struct ieee80211_vif *vif)
++{
++	bool *assoc = priv;
++
++	if (vif->type == NL80211_IFTYPE_STATION && vif->cfg.assoc)
++		*assoc = true;
++}
++
+ int mt7615_mac_set_beacon_filter(struct mt7615_phy *phy,
+-				 struct ieee80211_vif *vif,
+-				 bool enable)
++				 struct ieee80211_vif *vif)
+ {
+ 	struct mt7615_dev *dev = phy->dev;
+ 	bool ext_phy = phy != &dev->phy;
++	bool assoc = false;
+ 	int err;
+ 
+ 	if (!mt7615_firmware_offload(dev))
+@@ -2293,14 +2302,24 @@ int mt7615_mac_set_beacon_filter(struct mt7615_phy *phy,
+ 	if (err)
+ 		return err;
+ 
+-	if (phy->n_beacon_vif) {
++	if (phy->n_beacon_vif)
+ 		vif->driver_flags &= ~IEEE80211_VIF_BEACON_FILTER;
+-		mt76_clear(dev, MT_WF_RFCR(ext_phy),
+-			   MT_WF_RFCR_DROP_OTHER_BEACON);
+-	} else {
++	else
+ 		vif->driver_flags |= IEEE80211_VIF_BEACON_FILTER;
++
++	ieee80211_iterate_active_interfaces_atomic(phy->mt76->hw,
++			IEEE80211_IFACE_ITER_RESUME_ALL,
++			mt7615_mac_sta_assoc_iter, &assoc);
++
++	/* mt7615_configure_filter() writes phy->rxfilter to MT_WF_RFCR */
++	if (assoc && !phy->n_beacon_vif) {
++		phy->rxfilter |= MT_WF_RFCR_DROP_OTHER_BEACON;
+ 		mt76_set(dev, MT_WF_RFCR(ext_phy),
+ 			 MT_WF_RFCR_DROP_OTHER_BEACON);
++	} else {
++		phy->rxfilter &= ~MT_WF_RFCR_DROP_OTHER_BEACON;
++		mt76_clear(dev, MT_WF_RFCR(ext_phy),
++			   MT_WF_RFCR_DROP_OTHER_BEACON);
+ 	}
+ 
+ 	return 0;
+diff --git a/mt7615/main.c b/mt7615/main.c
+index 4e1413e9..f526e860 100644
+--- a/mt7615/main.c
++++ b/mt7615/main.c
+@@ -257,6 +257,7 @@ static int mt7615_add_interface(struct ieee80211_hw *hw,
+ 	/* a beaconing vif wants other BSSs' beacons and no runtime PM */
+ 	if (mt7615_vif_sends_beacons(vif)) {
+ 		phy->n_beacon_vif++;
++		phy->rxfilter &= ~MT_WF_RFCR_DROP_OTHER_BEACON;
+ 		mt76_clear(dev, MT_WF_RFCR(ext_phy),
+ 			   MT_WF_RFCR_DROP_OTHER_BEACON);
+ 	}
+@@ -541,7 +542,8 @@ static void mt7615_configure_filter(struct ieee80211_hw *hw,
+ 			   MT_WF_RFCR_DROP_UNWANTED_CTL |
+ 			   MT_WF_RFCR_DROP_STBC_MULTI);
+ 
+-	if (phy->n_beacon_vif || !mt7615_firmware_offload(dev))
++	if (phy->n_beacon_vif || !mt7615_firmware_offload(dev) ||
++	    (*total_flags & (FIF_OTHER_BSS | FIF_BCN_PRBRESP_PROMISC)))
+ 		phy->rxfilter &= ~MT_WF_RFCR_DROP_OTHER_BEACON;
+ 
+ 	MT76_FILTER(OTHER_BSS, MT_WF_RFCR_DROP_OTHER_TIM |
+@@ -637,7 +639,7 @@ static void mt7615_bss_info_changed(struct ieee80211_hw *hw,
+ 						  info);
+ 
+ 	if (changed & BSS_CHANGED_ASSOC) {
+-		mt7615_mac_set_beacon_filter(phy, vif, vif->cfg.assoc);
++		mt7615_mac_set_beacon_filter(phy, vif);
+ 		if (!vif->cfg.assoc) {
+ 			mvif->gtk_rekey_offload = false;
+ 			mvif->mt76.rx_group_pn.key_mask = 0;
+diff --git a/mt7615/mt7615.h b/mt7615/mt7615.h
+index 357114e3..7fd57d88 100644
+--- a/mt7615/mt7615.h
++++ b/mt7615/mt7615.h
+@@ -530,8 +530,7 @@ int mt7615_init_debugfs(struct mt7615_dev *dev);
+ int mt7615_mcu_wait_response(struct mt7615_dev *dev, int cmd, int seq);
+ 
+ int mt7615_mac_set_beacon_filter(struct mt7615_phy *phy,
+-				 struct ieee80211_vif *vif,
+-				 bool enable);
++				 struct ieee80211_vif *vif);
+ int mt7615_mcu_set_bss_pm(struct mt7615_dev *dev, struct ieee80211_vif *vif,
+ 			  bool enable);
+ int __mt7663_load_firmware(struct mt7615_dev *dev);
+-- 
+2.56.1
+

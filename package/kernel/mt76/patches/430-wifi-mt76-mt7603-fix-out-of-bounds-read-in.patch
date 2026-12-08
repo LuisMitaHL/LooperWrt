@@ -1,0 +1,41 @@
+From 58ddfd207ac0833f0d478ff02ada430232c01fc2 Mon Sep 17 00:00:00 2001
+From: Maoyi Xie <maoyixie.tju@gmail.com>
+Date: Wed, 2 Dec 2026 09:01:28 +0800
+Subject: [PATCH] wifi: mt76: mt7603: fix out-of-bounds read in
+ mt7603_mac_add_txs
+
+mt7603_queue_rx_skb() walks the TXS entries up to skb->len. A frame of
+several DMA buffers is not linear, so skb->data only covers
+skb_headlen(skb) bytes, and the loop reads past the head buffer of the
+skb.
+
+Bound the walk by skb_headlen(skb). For a linear skb both lengths are
+equal.
+
+Found with a CodeQL-based static analysis tool. Reproduced in a
+userspace harness under AddressSanitizer. Not tested on hardware.
+
+Fixes: c8846e101502 ("mt76: add driver for MT7603E and MT7628/7688")
+Signed-off-by: Maoyi Xie <maoyixie.tju@gmail.com>
+Link: https://patch.msgid.link/20261202010130.442099-2-maoyixie.tju@gmail.com
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ mt7603/dma.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/mt7603/dma.c b/mt7603/dma.c
+index 491c8c93..b7cddd3e 100644
+--- a/mt7603/dma.c
++++ b/mt7603/dma.c
+@@ -113,7 +113,7 @@ void mt7603_queue_rx_skb(struct mt76_dev *mdev, enum mt76_rxq_id q,
+ {
+ 	struct mt7603_dev *dev = container_of(mdev, struct mt7603_dev, mt76);
+ 	__le32 *rxd = (__le32 *)skb->data;
+-	__le32 *end = (__le32 *)&skb->data[skb->len];
++	__le32 *end = (__le32 *)&skb->data[skb_headlen(skb)];
+ 	enum rx_pkt_type type;
+ 
+ 	type = le32_get_bits(rxd[0], MT_RXD0_PKT_TYPE);
+-- 
+2.56.1
+
