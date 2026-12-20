@@ -23,7 +23,7 @@ diff --git a/mt7915/main.c b/mt7915/main.c
 index 30652925..21e3b255 100644
 --- a/mt7915/main.c
 +++ b/mt7915/main.c
-@@ -899,10 +899,20 @@ void mt7915_mac_sta_remove(struct mt76_dev *mdev, struct ieee80211_vif *vif,
+@@ -963,11 +963,21 @@ void mt7915_mac_sta_remove(struct mt76_dev *mdev, struct ieee80211_vif *vif,
  {
  	struct mt7915_dev *dev = container_of(mdev, struct mt7915_dev, mt76);
  	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
@@ -41,6 +41,5 @@ index 30652925..21e3b255 100644
 +	}
 +	msta->twt.flowid_mask = 0;
 +
- 	spin_lock_bh(&mdev->sta_poll_lock);
- 	if (!list_empty(&msta->wcid.poll_list))
- 		list_del_init(&msta->wcid.poll_list);
+ 	if (msta->conn_state == CONN_STATE_CONNECT)
+ 		mt7915_rx_restore_other_sta(dev, msta);
