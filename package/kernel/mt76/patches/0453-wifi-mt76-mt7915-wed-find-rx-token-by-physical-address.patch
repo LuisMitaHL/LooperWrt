@@ -1,0 +1,81 @@
+From b951e24c3b69d34b1d6ed0726e08ad25cb2cbe9a Mon Sep 17 00:00:00 2001
+From: Shengyu Qu <wiagn233@outlook.com>
+Date: Mon, 21 Apr 2025 21:55:15 +0800
+Subject: [PATCH] wifi: mt76: mt7915: wed: find rx token by physical address
+
+The token id in RxDMAD may be incorrect when it is not the last frame
+due to WED HW bug. If the buffer of the token does not match the
+physical address in sdp0, look up the correct token by that address.
+
+Signed-off-by: Peter Chiu <chui-hao.chiu@mediatek.com>
+Signed-off-by: Shengyu Qu <wiagn233@outlook.com>
+Link: https://patch.msgid.link/OSZPR01MB84343FD3E9B6594643B426A098B82@OSZPR01MB8434.jpnprd01.prod.outlook.com
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ dma.c  |  4 +++-
+ mt76.h |  2 ++
+ tx.c   | 22 ++++++++++++++++++++++
+ 3 files changed, 27 insertions(+), 1 deletion(-)
+
+diff --git a/dma.c b/dma.c
+index 9b2c10f1..66858634 100644
+--- a/dma.c
++++ b/dma.c
+@@ -533,8 +533,10 @@ mt76_dma_get_buf(struct mt76_dev *dev, struct mt76_queue *q, int idx,
+ 
+ 	if (mt76_queue_is_wed_rx(q)) {
+ 		u32 token = FIELD_GET(MT_DMA_CTL_TOKEN, buf1);
+-		struct mt76_txwi_cache *t = mt76_rx_token_release(dev, token);
++		u32 addr = le32_to_cpu(desc->buf0);
++		struct mt76_txwi_cache *t;
+ 
++		t = mt76_rx_token_release_addr(dev, token, addr);
+ 		if (!t)
+ 			return NULL;
+ 
+diff --git a/mt76.h b/mt76.h
+index c2b46f2f..bbaba6f6 100644
+--- a/mt76.h
++++ b/mt76.h
+@@ -2237,6 +2237,8 @@ mt76_token_release(struct mt76_dev *dev, int token, bool *wake);
+ int mt76_token_consume(struct mt76_dev *dev, struct mt76_txwi_cache **ptxwi);
+ void __mt76_set_tx_blocked(struct mt76_dev *dev, bool blocked);
+ struct mt76_txwi_cache *mt76_rx_token_release(struct mt76_dev *dev, int token);
++struct mt76_txwi_cache *
++mt76_rx_token_release_addr(struct mt76_dev *dev, int token, u32 addr);
+ int mt76_rx_token_consume(struct mt76_dev *dev, void *ptr,
+ 			  struct mt76_txwi_cache *r, dma_addr_t phys);
+ int mt76_create_page_pool(struct mt76_dev *dev, struct mt76_queue *q);
+diff --git a/tx.c b/tx.c
+index d91e25e6..cd852dd2 100644
+--- a/tx.c
++++ b/tx.c
+@@ -1245,3 +1245,25 @@ mt76_rx_token_release(struct mt76_dev *dev, int token)
+ 	return t;
+ }
+ EXPORT_SYMBOL_GPL(mt76_rx_token_release);
++
++struct mt76_txwi_cache *
++mt76_rx_token_release_addr(struct mt76_dev *dev, int token, u32 addr)
++{
++	struct mt76_txwi_cache *t;
++	int id;
++
++	spin_lock_bh(&dev->rx_token_lock);
++	t = idr_find(&dev->rx_token, token);
++	if (!t || lower_32_bits(t->dma_addr) != addr) {
++		idr_for_each_entry(&dev->rx_token, t, id)
++			if (lower_32_bits(t->dma_addr) == addr)
++				break;
++		token = id;
++	}
++	if (t)
++		idr_remove(&dev->rx_token, token);
++	spin_unlock_bh(&dev->rx_token_lock);
++
++	return t;
++}
++EXPORT_SYMBOL_GPL(mt76_rx_token_release_addr);
+-- 
+2.98.0
+

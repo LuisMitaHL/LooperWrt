@@ -1,0 +1,41 @@
+From 3a3cf2d21382c545c07a586f036cbc657e4e6a64 Mon Sep 17 00:00:00 2001
+From: Bryam Vargas <hexlabsecurity@proton.me>
+Date: Mon, 14 Dec 2026 11:57:53 -0500
+Subject: [PATCH] wifi: mt76: usb: destroy the page pool when the RX entry
+ allocation fails
+
+mt76u_alloc_rx_queue() creates the queue's page pool and then allocates
+the entry array. When that allocation fails, q->ndesc is still 0.
+mt76u_free_rx() walks the queues with mt76_for_each_q_rx(), which skips
+a queue with no descriptors, so the page pool is never destroyed.
+
+Destroy it on that error path.
+
+Fixes: 2f5c3c77fc9b ("wifi: mt76: switch to page_pool allocator")
+Signed-off-by: Bryam Vargas <hexlabsecurity@proton.me>
+Link: https://patch.msgid.link/20261214-b4-disp-5716648d-v1-2-1a1f97cb997e@proton.me
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ usb.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/usb.c b/usb.c
+index 49db73b1..5085854d 100644
+--- a/usb.c
++++ b/usb.c
+@@ -845,8 +845,11 @@ mt76u_alloc_rx_queue(struct mt76_dev *dev, enum mt76_rxq_id qid)
+ 	q->entry = devm_kcalloc(dev->dev,
+ 				MT_NUM_RX_ENTRIES, sizeof(*q->entry),
+ 				GFP_KERNEL);
+-	if (!q->entry)
++	if (!q->entry) {
++		page_pool_destroy(q->page_pool);
++		q->page_pool = NULL;
+ 		return -ENOMEM;
++	}
+ 
+ 	q->ndesc = MT_NUM_RX_ENTRIES;
+ 	q->buf_size = PAGE_SIZE;
+-- 
+2.98.0
+

@@ -1,0 +1,53 @@
+From b7aaa14b1fff961a9edede144dbd18c78ff151ac Mon Sep 17 00:00:00 2001
+From: Bryam Vargas <hexlabsecurity@proton.me>
+Date: Fri, 18 Dec 2026 17:44:24 -0500
+Subject: [PATCH] wifi: mt76: mt7615: do not fail a ROC cancel
+
+mt7615_cancel_remain_on_channel() clears MT76_STATE_ROC and stops the
+ROC timer and work, then returns the error from the MCU command that
+ends the ROC. As on mt7921 and mt7925, the driver does not report the
+end of that ROC later. By inspection, the result is the same: the
+WARN_ON_ONCE in ieee80211_cancel_roc() fires, and the ROC stays on
+mac80211's list. The next scan never ends, and later scans get -EBUSY.
+The ROC ends when its interface goes down, when the system suspends, or
+when a second cancel comes.
+
+Send the command and return 0 whatever it returns.
+
+Fixes: c3800cc29197 ("mt76: mt7615: check mcu returned values in mt7615_ops")
+Signed-off-by: Bryam Vargas <hexlabsecurity@proton.me>
+---
+  mt7615/main.c |    8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/mt7615/main.c b/mt7615/main.c
+index f526e86021b2..85405c6e1a00 100644
+--- a/mt7615/main.c
++++ b/mt7615/main.c
+@@ -1226,7 +1226,6 @@ static int mt7615_cancel_remain_on_channel(struct ieee80211_hw *hw,
+ 					   struct ieee80211_vif *vif)
+ {
+ 	struct mt7615_phy *phy = mt7615_hw_phy(hw);
+-	int err;
+ 
+ 	if (!test_and_clear_bit(MT76_STATE_ROC, &phy->mt76->state))
+ 		return 0;
+@@ -1235,10 +1234,13 @@ static int mt7615_cancel_remain_on_channel(struct ieee80211_hw *hw,
+ 	cancel_work_sync(&phy->roc_work);
+ 
+ 	mt7615_mutex_acquire(phy->dev);
+-	err = mt7615_mcu_set_roc(phy, vif, NULL, 0);
++	mt7615_mcu_set_roc(phy, vif, NULL, 0);
+ 	mt7615_mutex_release(phy->dev);
+ 
+-	return err;
++	/* The ROC state is dropped and its end is not reported later, so an
++	 * error here would leave the ROC on mac80211's list.
++	 */
++	return 0;
+ }
+ 
+ static void mt7615_sta_set_decap_offload(struct ieee80211_hw *hw,
+-- 
+2.56.1
+

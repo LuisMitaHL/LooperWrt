@@ -1,0 +1,45 @@
+From 9f1be1ae058eaafcc2b5356e5ee313d7a34075d8 Mon Sep 17 00:00:00 2001
+From: Felix Fietkau <nbd@nbd.name>
+Date: Sat, 12 Dec 2026 21:57:36 +0100
+Subject: [PATCH] wifi: mt76: set up the RX PN state of a pairwise key under
+ rx_lock
+
+mt76_wcid_key_setup() writes the RX PN counters of a new pairwise key
+without dev->rx_lock. mt76_rx_complete() checks and advances the same
+counters under that lock, on another CPU. A frame checked during the
+setup can thus see a counter that is half old and half new.
+
+Write the RX PN counters of the key under dev->rx_lock. Every caller
+runs in the .set_key path, which can sleep and holds no spinlock.
+
+Fixes: 30ce7f4456ae ("mt76: validate rx CCMP PN")
+Link: https://patch.msgid.link/20261212205738.3482172-16-nbd@nbd.name
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ mac80211.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/mac80211.c b/mac80211.c
+index a9574263..23985e18 100644
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -1347,12 +1347,16 @@ void mt76_wcid_key_setup(struct mt76_dev *dev, struct mt76_wcid *wcid,
+ 	if (!key || !mt76_key_has_rx_pn(key))
+ 		return;
+ 
++	spin_lock_bh(&dev->rx_lock);
++
+ 	/* data frame */
+ 	for (i = 0; i < IEEE80211_NUM_TIDS; i++)
+ 		mt76_key_rx_pn_get(key, i, wcid->rx_key_pn[i]);
+ 
+ 	/* robust management frame */
+ 	mt76_key_rx_pn_get(key, -1, wcid->rx_key_pn[i]);
++
++	spin_unlock_bh(&dev->rx_lock);
+ }
+ EXPORT_SYMBOL(mt76_wcid_key_setup);
+ 
+-- 
+2.98.0
+

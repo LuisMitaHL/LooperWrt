@@ -1,0 +1,42 @@
+From 664f11a6e7edb158b6936371a21b1b062b6a6581 Mon Sep 17 00:00:00 2001
+From: Bryam Vargas <hexlabsecurity@proton.me>
+Date: Sun, 13 Dec 2026 08:48:52 -0500
+Subject: [PATCH] wifi: mt76: usb: do not mark the end of an empty RX sg list
+
+mt76u_fill_rx_sg() ends by marking the last entry of the sg list. When
+the first allocation fails, the list is empty: sg_init_marker() is
+called with a count of 0 and, since the count is unsigned, marks entry
+UINT_MAX. On 64-bit that is a write far outside the URB. On 32-bit the
+index wraps to the entry before the list, which is the end of the same
+struct urb. It happens when the RX URBs are allocated at probe and when
+a URB of the main RX queue is refilled.
+
+Skip the marker when the list is empty. The function still returns
+-ENOMEM, and probe then fails with that error.
+
+Fixes: b40b15e1521f ("mt76: add usb support to mt76 layer")
+Cc: stable@vger.kernel.org
+Signed-off-by: Bryam Vargas <hexlabsecurity@proton.me>
+Link: https://patch.msgid.link/20261213-b4-disp-dc649372-v1-1-3dd14fffb92b@proton.me
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ usb.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/usb.c b/usb.c
+index 9a701840..23d240a0 100644
+--- a/usb.c
++++ b/usb.c
+@@ -361,7 +361,8 @@ mt76u_fill_rx_sg(struct mt76_dev *dev, struct mt76_queue *q, struct urb *urb,
+ 
+ 	urb->num_sgs = max_t(int, i, urb->num_sgs);
+ 	urb->transfer_buffer_length = urb->num_sgs * q->buf_size;
+-	sg_init_marker(urb->sg, urb->num_sgs);
++	if (urb->num_sgs)
++		sg_init_marker(urb->sg, urb->num_sgs);
+ 
+ 	return i ? : -ENOMEM;
+ }
+-- 
+2.98.0
+

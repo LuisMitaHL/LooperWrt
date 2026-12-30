@@ -1,0 +1,61 @@
+From 64c2a704b0b6f60244f3b974c5a2547713ae61f9 Mon Sep 17 00:00:00 2001
+From: Ryan Brue <ryanbrue.dev@gmail.com>
+Date: Wed, 16 Dec 2026 19:21:04 -0600
+Subject: [PATCH] wifi: mt76: mt7615: don't update the regulatory domain while stopped
+
+On system suspend, cfg80211 can call mt7615_regd_notifier() after the
+bus suspend (mt7663s_suspend() on SDIO) has put the firmware into HIF
+suspend. The PSE barrier read after the first rate power batch then
+never gets an answer, and resume waits on the MCU mutex until the 20
+second MCU timeout. Skip the commands while the phy isn't running, and
+send them from mt7615_resume() as mt7615_start() already does.
+
+Fixes: 14a7ba034fcd ("wifi: mt76: mt792x: add PSE handling barrier for the large MCU cmd")
+Signed-off-by: Ryan Brue <ryanbrue.dev@gmail.com>
+---
+  mt7615/init.c |    5 +++++
+ mt7615/main.c |    5 +++++
+ 2 files changed, 10 insertions(+)
+
+diff --git a/mt7615/init.c b/mt7615/init.c
+index e6685c51fa6e..9e47d09002fc 100644
+--- a/mt7615/init.c
++++ b/mt7615/init.c
+@@ -350,6 +350,10 @@ mt7615_regd_notifier(struct wiphy *wiphy,
+ 
+ 	mt7615_mutex_acquire(dev);
+ 
++	/* the firmware may be suspended; start and resume send it again */
++	if (!test_bit(MT76_STATE_RUNNING, &mphy->state))
++		goto out;
++
+ 	if (chandef->chan->flags & IEEE80211_CHAN_RADAR)
+ 		mt7615_dfs_init_radar_detector(phy);
+ 
+@@ -358,6 +362,7 @@ mt7615_regd_notifier(struct wiphy *wiphy,
+ 		mt76_connac_mcu_set_rate_txpower(mphy);
+ 	}
+ 
++out:
+ 	mt7615_mutex_release(dev);
+ }
+ 
+diff --git a/mt7615/main.c b/mt7615/main.c
+index f526e86021b2..9c8b75ca1de2 100644
+--- a/mt7615/main.c
++++ b/mt7615/main.c
+@@ -1334,6 +1334,11 @@ static int mt7615_resume(struct ieee80211_hw *hw)
+ 					    mt76_connac_mcu_set_suspend_iter,
+ 					    phy->mt76);
+ 
++	if (mt7615_firmware_offload(dev)) {
++		mt76_connac_mcu_set_channel_domain(phy->mt76);
++		mt76_connac_mcu_set_rate_txpower(phy->mt76);
++	}
++
+ 	timeout = mt7615_get_macwork_timeout(dev);
+ 	ieee80211_queue_delayed_work(hw, &phy->mt76->mac_work, timeout);
+ 
+-- 
+2.56.1
+

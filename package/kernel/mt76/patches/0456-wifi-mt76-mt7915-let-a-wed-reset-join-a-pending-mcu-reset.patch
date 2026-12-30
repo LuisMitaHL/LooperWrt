@@ -1,0 +1,79 @@
+From ed746aecc516885f3566f3cc5e85a50cee27c40f Mon Sep 17 00:00:00 2001
+From: Felix Fietkau <nbd@nbd.name>
+Date: Tue, 24 Nov 2026 05:51:14 +0100
+Subject: [PATCH] wifi: mt76: mt7915: let a WED reset join a pending MCU reset
+
+mt7915_mmio_wed_reset() sends its L1 trigger without the device mutex,
+so the trigger can meet a pending L1 or full reset.
+mt76_mcu_skb_send_and_get_msg() then refuses the trigger. The op fails,
+and the Ethernet reset goes on without the WED handshake of the WLAN
+DMA.
+
+Send the trigger under the mutex, which a reset work holds from before
+its WED handshake until it clears MT76_MCU_RESET. Set the WED reset
+state under the mutex too, so that a running reset does not wait for a
+handshake of the blocked op. Where a reset is pending, send no trigger
+and wait for the WED handshake of that reset. Release RTNL before the
+op takes the mutex, as it already does for the handshake, since a
+running reset holds the mutex until it ends.
+
+The interrupt handler sets MT76_MCU_RESET without the mutex, so the
+host can still refuse the trigger. Take that as a pending reset.
+
+Fixes: 36b7fce131ff ("wifi: mt76: mt7915: add mt7915 wed reset callbacks")
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ mt7915/mmio.c | 24 ++++++++++++++++++------
+ 1 file changed, 18 insertions(+), 6 deletions(-)
+
+diff --git a/mt7915/mmio.c b/mt7915/mmio.c
+index 548dfecd..3ff108f3 100644
+--- a/mt7915/mmio.c
++++ b/mt7915/mmio.c
+@@ -605,25 +605,37 @@ static int mt7915_mmio_wed_reset(struct mtk_wed_device *wed)
+ 	struct mt76_dev *mdev = container_of(wed, struct mt76_dev, mmio.wed);
+ 	struct mt7915_dev *dev = container_of(mdev, struct mt7915_dev, mt76);
+ 	struct mt76_phy *mphy = &dev->mphy;
+-	int ret;
++	int ret = 0;
+ 
+ 	ASSERT_RTNL();
+ 
+-	if (test_and_set_bit(MT76_STATE_WED_RESET, &mphy->state))
++	rtnl_unlock();
++	mutex_lock(&mdev->mutex);
++
++	if (test_and_set_bit(MT76_STATE_WED_RESET, &mphy->state)) {
++		mutex_unlock(&mdev->mutex);
++		rtnl_lock();
+ 		return -EBUSY;
++	}
++
++	/* a reset that is still pending runs the WED handshake */
++	if (!test_bit(MT76_MCU_RESET, &mphy->state))
++		ret = mt7915_mcu_set_ser(dev, SER_RECOVER, SER_SET_RECOVER_L1,
++					 mphy->band_idx);
++	if (ret == -ESHUTDOWN)
++		ret = 0;
++
++	mutex_unlock(&mdev->mutex);
+ 
+-	ret = mt7915_mcu_set_ser(dev, SER_RECOVER, SER_SET_RECOVER_L1,
+-				 mphy->band_idx);
+ 	if (ret)
+ 		goto out;
+ 
+-	rtnl_unlock();
+ 	if (!wait_for_completion_timeout(&mdev->mmio.wed_reset, 20 * HZ)) {
+ 		dev_err(mdev->dev, "wed reset timeout\n");
+ 		ret = -ETIMEDOUT;
+ 	}
+-	rtnl_lock();
+ out:
++	rtnl_lock();
+ 	clear_bit(MT76_STATE_WED_RESET, &mphy->state);
+ 
+ 	return ret;
+-- 
+2.98.0
+

@@ -1,0 +1,40 @@
+From 12590e77a6c926ace4e955a37031aa86abb666f1 Mon Sep 17 00:00:00 2001
+From: Bryam Vargas <hexlabsecurity@proton.me>
+Date: Sun, 13 Dec 2026 08:48:56 -0500
+Subject: [PATCH] wifi: mt76: usb: do not hand up more than what was received
+
+For drivers with MT_DRV_RX_DMA_HDR, mt76u_get_rx_entry_len() returns the
+length in the frame's header without checking it against the length of
+the transfer. With scatter-gather the frame is built from the header's
+length, so if a transfer is shorter than its header says, the frame is
+handed up with whatever the RX buffers held before, which for a new
+page of the pool is uninitialized memory.
+
+Limit the length to what was received. Without scatter-gather the frame
+was already limited that way.
+
+Fixes: 94d4d07675fa ("mt76: mt76u: introduce MT_DRV_RX_DMA_HDR flag")
+Cc: stable@vger.kernel.org
+Signed-off-by: Bryam Vargas <hexlabsecurity@proton.me>
+Link: https://patch.msgid.link/20261213-b4-disp-dc649372-v1-5-3dd14fffb92b@proton.me
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ usb.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/usb.c b/usb.c
+index b2a39e05..444c3364 100644
+--- a/usb.c
++++ b/usb.c
+@@ -477,7 +477,7 @@ mt76u_get_rx_entry_len(struct mt76_dev *dev, u8 *data,
+ 
+ 	dma_len = get_unaligned_le16(data);
+ 	if (dev->drv->drv_flags & MT_DRV_RX_DMA_HDR)
+-		return dma_len;
++		return min_t(u32, dma_len, data_len);
+ 
+ 	min_len = MT_DMA_HDR_LEN + MT_RX_RXWI_LEN + MT_FCE_INFO_LEN;
+ 	if (data_len < min_len || !dma_len ||
+-- 
+2.98.0
+

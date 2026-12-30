@@ -1,0 +1,49 @@
+From 0d71a88bce345972a5f564e14b8b3ed36355d5f9 Mon Sep 17 00:00:00 2001
+From: Bryam Vargas <hexlabsecurity@proton.me>
+Date: Fri, 18 Dec 2026 13:51:45 -0500
+Subject: [PATCH] wifi: mt76: mt7615: do not fail a scheduled scan stop
+
+mt7615_stop_sched_scan() returns the error from its MCU command. As on
+mt7921 and mt7925, cfg80211 then keeps the scheduled scan request, and
+mac80211 keeps its pointer to the interface. mt76 never reports the
+stop itself. By inspection, the results are the same: a WARN_ON when
+the interface is closed, no new scheduled scan, and a later read of
+freed memory.
+
+Send the command and return 0 whatever it returns.
+
+Fixes: 20305f981774 ("mt76: mt7615: introduce scheduled scan support")
+Signed-off-by: Bryam Vargas <hexlabsecurity@proton.me>
+---
+  mt7615/main.c |    8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/mt7615/main.c b/mt7615/main.c
+index f526e86021b2..e12fbaf0c2e6 100644
+--- a/mt7615/main.c
++++ b/mt7615/main.c
+@@ -1178,16 +1178,18 @@ mt7615_stop_sched_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
+ {
+ 	struct mt7615_dev *dev = mt7615_hw_dev(hw);
+ 	struct mt76_phy *mphy = hw->priv;
+-	int err;
+ 
+ 	if (!mt7615_firmware_offload(dev))
+ 		return -EOPNOTSUPP;
+ 
+ 	mt7615_mutex_acquire(dev);
+-	err = mt76_connac_mcu_sched_scan_enable(mphy, vif, false);
++	mt76_connac_mcu_sched_scan_enable(mphy, vif, false);
+ 	mt7615_mutex_release(dev);
+ 
+-	return err;
++	/* The driver does not report the stop later, so an error here would
++	 * leave the scan active for cfg80211 and mac80211.
++	 */
++	return 0;
+ }
+ 
+ static int mt7615_remain_on_channel(struct ieee80211_hw *hw,
+-- 
+2.56.1
+

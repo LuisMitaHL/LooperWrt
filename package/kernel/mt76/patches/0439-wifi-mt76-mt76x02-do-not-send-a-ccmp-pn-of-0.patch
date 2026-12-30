@@ -1,0 +1,51 @@
+From db325d8a60f3a286ee8ea113f156d18eb34061e6 Mon Sep 17 00:00:00 2001
+From: Rosen Penev <rosenp@gmail.com>
+Date: Fri, 11 Dec 2026 20:55:27 -0800
+Subject: [PATCH] wifi: mt76: mt76x02: do not send a CCMP PN of 0
+
+mt76x02_mac_wcid_set_key() seeds the WCID's hardware IV with the key's
+tx_pn, which is 0 for a new key. The hardware sends the IV it holds and
+increments it afterwards, so the first frame encrypted in hardware with
+a new key carries PN 0. A PN starts at 1, and a receiver that checks it
+drops PN 0 as a replay: mac80211 counts it as RX_DROP_U_REPLAY. The
+first unicast frame from an MT7612U AP after each association is lost,
+usually an ARP reply or the frame that answers one, and the station
+waits a second for the ARP retry. The software IV path takes
+atomic64_inc_return() and starts at 1 already.
+
+Seed the hardware with the PN after tx_pn. This also applies to the
+TKIP TSC, which starts at 1 too. A restart, which reads the hardware IV
+back into tx_pn first, now skips one PN.
+
+Tested with an MT7612U (mt76x2u) AP and a BCM4331 station, WPA2-PSK on
+channel 36: the first ping after association was lost or a second late
+in 8 of 8 reconnects before and answered at once in 6 of 6 after, and
+the AP's first unicast CCMP frame carries PN 1. WPA2, PMF, SAE and PTK
+and GTK rekeys pass with the MT7612U as AP and as station.
+
+Fixes: ee676cd5017c ("mt76: add driver code for MT76x2u based devices")
+Fixes: 7bc04215a66b ("mt76: add driver code for MT76x2e")
+Signed-off-by: Rosen Penev <rosenp@gmail.com>
+Link: https://patch.msgid.link/20261212045527.1437149-11-rosenp@gmail.com
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ mt76x02_mac.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/mt76x02_mac.c b/mt76x02_mac.c
+index 67840b73..21f7e894 100644
+--- a/mt76x02_mac.c
++++ b/mt76x02_mac.c
+@@ -123,7 +123,8 @@ int mt76x02_mac_wcid_set_key(struct mt76x02_dev *dev, u8 idx,
+ 		mt76_rmw_field(dev, MT_WCID_ATTR(idx), MT_WCID_ATTR_PAIRWISE,
+ 			       !!(key->flags & IEEE80211_KEY_FLAG_PAIRWISE));
+ 
+-		pn = atomic64_read(&key->tx_pn);
++		/* The hardware sends the IV it holds and then increments it */
++		pn = atomic64_read(&key->tx_pn) + 1;
+ 
+ 		iv_data[3] = key->keyidx << 6;
+ 		if (cipher >= MT76X02_CIPHER_TKIP) {
+-- 
+2.98.0
+

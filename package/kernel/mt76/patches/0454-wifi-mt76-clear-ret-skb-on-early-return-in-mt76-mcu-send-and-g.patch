@@ -1,0 +1,41 @@
+From d784970c4e2e05e104ffa673d5d23172250d2c54 Mon Sep 17 00:00:00 2001
+From: Tony-TC Lee <tony-tc.lee@mediatek.com>
+Date: Wed, 16 Dec 2026 15:18:51 +0800
+Subject: [PATCH] wifi: mt76: clear ret_skb on early return in
+ mt76_mcu_send_and_get_msg()
+
+Callers of mt76_mcu_send_and_get_msg() commonly declare the response skb
+without an initializer and rely on the helper to set it. The helper does
+not do so on every path: it can return early through mcu_send_msg or on
+an allocation failure without touching *ret_skb at all.
+
+Existing callers only use the skb on success, so this is not a runtime
+bug today, but it leaves the out parameter undefined on error and makes
+every caller look like an uninitialized read. Clear *ret_skb up front so
+it is always valid on return, matching mt76_mcu_skb_send_and_get_msg().
+
+Assisted-by: LLM
+Signed-off-by: Tony-TC Lee <tony-tc.lee@mediatek.com>
+Link: https://patch.msgid.link/20261216071851.1105865-1-jb.tsai@mediatek.com
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ mcu.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/mcu.c b/mcu.c
+index 51d6593c..e66420ce 100644
+--- a/mcu.c
++++ b/mcu.c
+@@ -58,6 +58,9 @@ int mt76_mcu_send_and_get_msg(struct mt76_dev *dev, int cmd, const void *data,
+ {
+ 	struct sk_buff *skb;
+ 
++	if (ret_skb)
++		*ret_skb = NULL;
++
+ 	if (dev->mcu_ops->mcu_send_msg)
+ 		return dev->mcu_ops->mcu_send_msg(dev, mt76_mcu_cmd_strip(cmd),
+ 						  data, len, wait_resp);
+-- 
+2.98.0
+

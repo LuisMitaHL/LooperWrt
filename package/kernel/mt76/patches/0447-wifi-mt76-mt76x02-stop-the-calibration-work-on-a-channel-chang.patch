@@ -1,0 +1,98 @@
+From 5414afe9509cac38218d06abdf0b805a244462ab Mon Sep 17 00:00:00 2001
+From: Felix Fietkau <nbd@nbd.name>
+Date: Sat, 12 Dec 2026 21:57:33 +0100
+Subject: [PATCH] wifi: mt76: mt76x02: stop the calibration work on a channel
+ change
+
+Since commit f4fdd7716290 ("wifi: mt76: partially move channel change
+code to core"), mt76x0 and mt76x2 no longer cancel the calibration work
+before a channel change. During a scan, the work then calibrates the
+scan channel, and each off-channel step of the scan takes longer.
+
+Cancel the calibration work before each channel change.
+mt76x02_sw_scan_complete() queues it again when the scan is done.
+
+Fixes: f4fdd7716290 ("wifi: mt76: partially move channel change code to core")
+Link: https://patch.msgid.link/20261212205738.3482172-13-nbd@nbd.name
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ mt76x0/main.c     | 2 +-
+ mt76x02.h         | 1 +
+ mt76x02_util.c    | 8 ++++++++
+ mt76x2/pci_main.c | 2 +-
+ mt76x2/usb_main.c | 2 +-
+ 5 files changed, 12 insertions(+), 3 deletions(-)
+
+diff --git a/mt76x0/main.c b/mt76x0/main.c
+index a2763cf6..a22ba75a 100644
+--- a/mt76x0/main.c
++++ b/mt76x0/main.c
+@@ -64,7 +64,7 @@ int mt76x0_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
+ 	struct mt76x02_dev *dev = hw->priv;
+ 
+ 	if (changed & IEEE80211_CONF_CHANGE_CHANNEL)
+-		mt76_update_channel(&dev->mphy);
++		mt76x02_change_channel(dev);
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+ 
+diff --git a/mt76x02.h b/mt76x02.h
+index da35daeb..219c37f1 100644
+--- a/mt76x02.h
++++ b/mt76x02.h
+@@ -199,6 +199,7 @@ int mt76x02_tx_prepare_skb(struct mt76_dev *mdev, void *txwi,
+ 			   enum mt76_txq_id qid, struct mt76_wcid *wcid,
+ 			   struct ieee80211_sta *sta,
+ 			   struct mt76_tx_info *tx_info);
++int mt76x02_change_channel(struct mt76x02_dev *dev);
+ void mt76x02_sw_scan_complete(struct ieee80211_hw *hw,
+ 			      struct ieee80211_vif *vif);
+ void mt76x02_sta_ps(struct mt76_dev *dev, struct ieee80211_sta *sta, bool ps);
+diff --git a/mt76x02_util.c b/mt76x02_util.c
+index 4784affe..085a4b39 100644
+--- a/mt76x02_util.c
++++ b/mt76x02_util.c
+@@ -628,6 +628,14 @@ void mt76x02_remove_hdr_pad(struct sk_buff *skb, int len)
+ }
+ EXPORT_SYMBOL_GPL(mt76x02_remove_hdr_pad);
+ 
++int mt76x02_change_channel(struct mt76x02_dev *dev)
++{
++	cancel_delayed_work_sync(&dev->cal_work);
++
++	return mt76_update_channel(&dev->mphy);
++}
++EXPORT_SYMBOL_GPL(mt76x02_change_channel);
++
+ void mt76x02_sw_scan_complete(struct ieee80211_hw *hw,
+ 			      struct ieee80211_vif *vif)
+ {
+diff --git a/mt76x2/pci_main.c b/mt76x2/pci_main.c
+index 7f61f4af..2865e519 100644
+--- a/mt76x2/pci_main.c
++++ b/mt76x2/pci_main.c
+@@ -90,7 +90,7 @@ mt76x2_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+ 	if (changed & IEEE80211_CONF_CHANGE_CHANNEL)
+-		mt76_update_channel(&dev->mphy);
++		mt76x02_change_channel(dev);
+ 
+ 	return 0;
+ }
+diff --git a/mt76x2/usb_main.c b/mt76x2/usb_main.c
+index 57550ab3..ef83c6e2 100644
+--- a/mt76x2/usb_main.c
++++ b/mt76x2/usb_main.c
+@@ -84,7 +84,7 @@ mt76x2u_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+ 	if (changed & IEEE80211_CONF_CHANGE_CHANNEL)
+-		mt76_update_channel(&dev->mphy);
++		mt76x02_change_channel(dev);
+ 
+ 	return err;
+ }
+-- 
+2.98.0
+

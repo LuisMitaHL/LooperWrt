@@ -1,0 +1,78 @@
+From cd5a8ec7025b480932eee69654275b289f19683d Mon Sep 17 00:00:00 2001
+From: Bryam Vargas <hexlabsecurity@proton.me>
+Date: Mon, 14 Dec 2026 20:11:13 -0500
+Subject: [PATCH] wifi: mt76: check the WED state only for MMIO devices
+
+struct mt76_dev keeps the MMIO, USB and SDIO state in one union.
+mt76_rx_poll_complete() and mt76_tx_status_skb_add() run for every bus,
+and they check mtk_wed_device_active(&dev->mmio.wed). With
+CONFIG_NET_MEDIATEK_SOC_WED, that check reads wed.ops, which on a USB or
+SDIO device is a field of struct mt76_usb or struct mt76_sdio. On USB it
+is part of usb_ctrl_mtx: a pointer that was never NULL before commit
+25500ba7e77c ("locking/mutex: Remove the list_head from struct mutex").
+Since that commit, it is not NULL while a task waits for the mutex.
+While it is not NULL, RX frames can skip mt76_rx_aggr_reorder(), and
+mt76_tx_status_skb_add() returns MT_PACKET_ID_WED for data frames that
+expect an ACK and do not ask for a TX status.
+
+Check mt76_is_mmio() first, as commit 5683e1488aa9 ("wifi: mt76: connac:
+do not check WED status for non-mmio devices") did for another WED
+check. Do the same in mt76_connac2_mac_fill_txs(): a USB or SDIO device
+does not reach its WED branch today, so that part changes nothing.
+
+Fixes: 4f831d18d12d ("wifi: mt76: mt7915: enable WED RX support")
+Fixes: f39d499345dd ("wifi: mt76: mt7915: rework tx bytes counting when WED is active")
+Cc: stable@vger.kernel.org
+Signed-off-by: Bryam Vargas <hexlabsecurity@proton.me>
+Link: https://patch.msgid.link/20261214-b4-disp-a0e973f2-v1-2-066a18287ea7@proton.me
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ mac80211.c        | 3 ++-
+ mt76_connac_mac.c | 2 +-
+ tx.c              | 3 ++-
+ 3 files changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/mac80211.c b/mac80211.c
+index 80470cdd..9ac52bce 100644
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -1851,7 +1851,8 @@ void mt76_rx_poll_complete(struct mt76_dev *dev, enum mt76_rxq_id q,
+ 
+ 	while ((skb = __skb_dequeue(&dev->rx_skb[q])) != NULL) {
+ 		mt76_check_sta(dev, skb);
+-		if ((mtk_wed_device_active(&dev->mmio.wed) &&
++		if ((mt76_is_mmio(dev) &&
++		     mtk_wed_device_active(&dev->mmio.wed) &&
+ 		     mtk_wed_get_rx_capa(&dev->mmio.wed)) ||
+ 		    mt76_npu_device_active(dev))
+ 			__skb_queue_tail(&frames, skb);
+diff --git a/mt76_connac_mac.c b/mt76_connac_mac.c
+index 653d5162..5fa262b6 100644
+--- a/mt76_connac_mac.c
++++ b/mt76_connac_mac.c
+@@ -639,7 +639,7 @@ bool mt76_connac2_mac_fill_txs(struct mt76_dev *dev, struct mt76_wcid *wcid,
+ 	txs = le32_to_cpu(txs_data[0]);
+ 
+ 	/* PPDU based reporting */
+-	if (mtk_wed_device_active(&dev->mmio.wed) &&
++	if (mt76_is_mmio(dev) && mtk_wed_device_active(&dev->mmio.wed) &&
+ 	    FIELD_GET(MT_TXS0_TXS_FORMAT, txs) > 1) {
+ 		stats->tx_bytes +=
+ 			le32_get_bits(txs_data[5], MT_TXS5_MPDU_TX_BYTE) -
+diff --git a/tx.c b/tx.c
+index beace767..d91e25e6 100644
+--- a/tx.c
++++ b/tx.c
+@@ -139,7 +139,8 @@ mt76_tx_status_skb_add(struct mt76_dev *dev, struct mt76_wcid *wcid,
+ 
+ 	if (!(info->flags & (IEEE80211_TX_CTL_REQ_TX_STATUS |
+ 			     IEEE80211_TX_CTL_RATE_CTRL_PROBE))) {
+-		if (mtk_wed_device_active(&dev->mmio.wed) &&
++		if (mt76_is_mmio(dev) &&
++		    mtk_wed_device_active(&dev->mmio.wed) &&
+ 		    ((info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) ||
+ 		     ieee80211_is_data(hdr->frame_control)))
+ 			return MT_PACKET_ID_WED;
+-- 
+2.98.0
+

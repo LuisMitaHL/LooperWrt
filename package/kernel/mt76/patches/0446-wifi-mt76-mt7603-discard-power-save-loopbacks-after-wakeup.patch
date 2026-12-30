@@ -1,0 +1,59 @@
+From 6c215f9b4611840aa11f5547c15cb83314296e90 Mon Sep 17 00:00:00 2001
+From: Cristian Papa <pcristian292@gmail.com>
+Date: Wed, 14 Oct 2026 03:22:25 -0300
+Subject: [PATCH] wifi: mt76: mt7603: discard power-save loopbacks after wakeup
+
+A station wakeup drains its power-save queue once, while frames
+redirected by the PSE can still be waiting on the MCU RX ring. Processing
+those loopbacks after the wakeup queues them for an already awake station
+and sets the driver's buffered indication again. The stale frames remain
+queued until another service period or sleep/wake transition drains them.
+
+Check ps_sleeping under ps_lock before buffering a loopback, and publish
+the buffered indication under the same lock. The wakeup's state change
+and queue drain use that lock too, so late frames cannot repopulate the
+queue or leave a stale buffered indication after the wakeup.
+
+Discard late frames rather than retransmitting their old sequence and
+packet numbers after newer traffic or a wakeup BAR. This loses the late
+frame; it does not recover delivery. Use the station's sleep state, not
+the temporary hardware PS bypass used during U-APSD service periods.
+
+Fixes: c8846e101502 ("mt76: add driver for MT7603E and MT7628/7688")
+Assisted-by: LLM
+Signed-off-by: Cristian Papa <pcristian292@gmail.com>
+Link: https://patch.msgid.link/20261014062225.9238-1-pcristian292@gmail.com
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ mt7603/dma.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/mt7603/dma.c b/mt7603/dma.c
+index b7cddd3e..3c61b11a 100644
+--- a/mt7603/dma.c
++++ b/mt7603/dma.c
+@@ -88,7 +88,6 @@ mt7603_rx_loopback_skb(struct mt7603_dev *dev, struct sk_buff *skb)
+ 	}
+ 
+ 	skb->priority = tid;
+-	ieee80211_sta_set_buffered(sta, tid, true);
+ 
+ 	val = le32_to_cpu(txd[0]);
+ 	val &= ~(MT_TXD0_P_IDX | MT_TXD0_Q_IDX);
+@@ -96,6 +95,13 @@ mt7603_rx_loopback_skb(struct mt7603_dev *dev, struct sk_buff *skb)
+ 	txd[0] = cpu_to_le32(val);
+ 
+ 	spin_lock_bh(&dev->ps_lock);
++	/* The wake-up may have drained psq before this loopback arrived. */
++	if (!msta->ps_sleeping) {
++		spin_unlock_bh(&dev->ps_lock);
++		goto free;
++	}
++
++	ieee80211_sta_set_buffered(sta, tid, true);
+ 	__skb_queue_tail(&msta->psq, skb);
+ 	if (skb_queue_len(&msta->psq) >= 64) {
+ 		skb = __skb_dequeue(&msta->psq);
+-- 
+2.98.0
+
