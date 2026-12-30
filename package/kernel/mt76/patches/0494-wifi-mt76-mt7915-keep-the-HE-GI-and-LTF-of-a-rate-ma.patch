@@ -1,0 +1,157 @@
+From 20f09fe71eee852ef060622a2ad7926d4e12ed02 Mon Sep 17 00:00:00 2001
+From: Felix Fietkau <nbd@nbd.name>
+Date: Sun, 13 Dec 2026 17:30:51 +0100
+Subject: [PATCH] wifi: mt76: mt7915: keep the HE GI and LTF of a rate mask to
+ valid pairs
+
+cfg80211 checks the HE GI and the HE LTF of a rate mask each alone, and
+mt7915_mcu_add_rate_ctrl_fixed() fills a half that the mask leaves unset
+with 0.8 us GI or 2x LTF, or does not send it. A mask can thus give the
+firmware a pair that the HE SU PPDU does not allow, for example a 3.2 us
+GI with 2x LTF for a single rate, which the firmware writes into the
+rate entry of the station. With several rates the firmware takes both
+halves from its stored values as soon as either is fixed, so a fixed GI
+alone pairs with whatever LTF it stored before.
+
+Fill an unset half with the mandatory pair of the set half: 4x LTF for
+a 3.2 us GI, a 3.2 us GI for 4x LTF and a 0.8 us GI for any other LTF,
+and send both halves. Refuse a mask whose explicit pair the HE SU PPDU
+does not allow. The 0.8 us GI with 1x or 4x LTF is optional, so a
+station that does not declare it in its HE PHY capabilities gets 2x LTF
+or a 3.2 us GI in its place.
+
+Fixes: 70fd1333cd32 ("mt76: mt7915: rework .set_bitrate_mask() to support more options")
+Fixes: 06f2cef7111e ("wifi: mt76: mt7915: send a single fixed rate with mode, NSS and bandwidth")
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ mt76_connac_mcu.c | 37 +++++++++++++++++++++++++++++++++++++
+ mt76_connac_mcu.h |  2 ++
+ mt7915/main.c     | 24 ++++++++++++++++++++++++
+ mt7915/mcu.c      | 10 ++++------
+ 4 files changed, 67 insertions(+), 6 deletions(-)
+
+diff --git a/mt76_connac_mcu.c b/mt76_connac_mcu.c
+index 97f6b825..5ae16063 100644
+--- a/mt76_connac_mcu.c
++++ b/mt76_connac_mcu.c
+@@ -1376,6 +1376,43 @@ u8 mt76_connac_get_phy_mode(struct mt76_phy *phy, struct ieee80211_vif *vif,
+ }
+ EXPORT_SYMBOL_GPL(mt76_connac_get_phy_mode);
+ 
++/* HE SU PPDU pairs of 802.11-2024 Table 27-32; the 0.8 us GI with 1x or
++ * 4x LTF is optional and needs the HE PHY capability of the peer
++ */
++bool mt76_connac_he_gi_ltf_fill(u8 *gi, u8 *ltf,
++				const struct ieee80211_he_cap_elem *peer)
++{
++	if (*gi == GENMASK(7, 0))
++		*gi = *ltf == NL80211_RATE_INFO_HE_4XLTF ?
++		      NL80211_RATE_INFO_HE_GI_3_2 : NL80211_RATE_INFO_HE_GI_0_8;
++	if (*ltf == GENMASK(7, 0))
++		*ltf = *gi == NL80211_RATE_INFO_HE_GI_3_2 ?
++		       NL80211_RATE_INFO_HE_4XLTF : NL80211_RATE_INFO_HE_2XLTF;
++
++	if (peer && *gi == NL80211_RATE_INFO_HE_GI_0_8) {
++		if (*ltf == NL80211_RATE_INFO_HE_1XLTF &&
++		    !(peer->phy_cap_info[1] &
++		      IEEE80211_HE_PHY_CAP1_HE_LTF_AND_GI_FOR_HE_PPDUS_0_8US))
++			*ltf = NL80211_RATE_INFO_HE_2XLTF;
++		if (*ltf == NL80211_RATE_INFO_HE_4XLTF &&
++		    !(peer->phy_cap_info[7] &
++		      IEEE80211_HE_PHY_CAP7_HE_SU_MU_PPDU_4XLTF_AND_08_US_GI))
++			*gi = NL80211_RATE_INFO_HE_GI_3_2;
++	}
++
++	switch (*ltf) {
++	case NL80211_RATE_INFO_HE_1XLTF:
++		return *gi == NL80211_RATE_INFO_HE_GI_0_8;
++	case NL80211_RATE_INFO_HE_2XLTF:
++		return *gi != NL80211_RATE_INFO_HE_GI_3_2;
++	case NL80211_RATE_INFO_HE_4XLTF:
++		return *gi != NL80211_RATE_INFO_HE_GI_1_6;
++	default:
++		return false;
++	}
++}
++EXPORT_SYMBOL_GPL(mt76_connac_he_gi_ltf_fill);
++
+ u8 mt76_connac_get_phy_mode_ext(struct mt76_phy *phy, struct ieee80211_bss_conf *conf,
+ 				enum nl80211_band band)
+ {
+diff --git a/mt76_connac_mcu.h b/mt76_connac_mcu.h
+index ed57a6d5..dedc7b11 100644
+--- a/mt76_connac_mcu.h
++++ b/mt76_connac_mcu.h
+@@ -2048,6 +2048,8 @@ u8 mt76_connac_get_phy_mode(struct mt76_phy *phy, struct ieee80211_vif *vif,
+ 			    struct ieee80211_link_sta *sta);
+ u8 mt76_connac_get_phy_mode_ext(struct mt76_phy *phy, struct ieee80211_bss_conf *conf,
+ 				enum nl80211_band band);
++bool mt76_connac_he_gi_ltf_fill(u8 *gi, u8 *ltf,
++				const struct ieee80211_he_cap_elem *peer);
+ 
+ int mt76_connac_mcu_add_key(struct mt76_dev *dev, struct ieee80211_vif *vif,
+ 			    struct mt76_connac_sta_key_conf *sta_key_conf,
+diff --git a/mt7915/main.c b/mt7915/main.c
+index 119cbf18..43c7533b 100644
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -1382,6 +1382,27 @@ static void mt7915_sta_rc_update(struct ieee80211_hw *hw,
+ 	ieee80211_queue_work(hw, &dev->rc_work);
+ }
+ 
++static bool
++mt7915_bitrate_mask_he_valid(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
++			     const struct cfg80211_bitrate_mask *mask)
++{
++	int band;
++
++	for (band = 0; band < NUM_NL80211_BANDS; band++) {
++		struct ieee80211_supported_band *sband = hw->wiphy->bands[band];
++		u8 gi = mask->control[band].he_gi;
++		u8 ltf = mask->control[band].he_ltf;
++
++		if (!sband || !ieee80211_get_he_iftype_cap_vif(sband, vif))
++			continue;
++
++		if (!mt76_connac_he_gi_ltf_fill(&gi, &ltf, NULL))
++			return false;
++	}
++
++	return true;
++}
++
+ static int
+ mt7915_set_bitrate_mask(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 			const struct cfg80211_bitrate_mask *mask)
+@@ -1391,6 +1412,9 @@ mt7915_set_bitrate_mask(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 	struct mt7915_dev *dev = phy->dev;
+ 	u32 changed = IEEE80211_RC_SUPP_RATES_CHANGED;
+ 
++	if (!mt7915_bitrate_mask_he_valid(hw, vif, mask))
++		return -EINVAL;
++
+ 	mvif->bitrate_mask = *mask;
+ 
+ 	/* if multiple rates across different preambles are given we can
+diff --git a/mt7915/mcu.c b/mt7915/mcu.c
+index 165719cb..92085ff8 100644
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -1620,13 +1620,11 @@ mt7915_mcu_add_rate_ctrl_fixed(struct mt7915_dev *dev,
+ 
+ 	if (he) {
+ 		gi = mask->control[band].he_gi;
+-		fixed_gi = gi != GENMASK(7, 0);
+-		if (!fixed_gi)
+-			gi = NL80211_RATE_INFO_HE_GI_0_8;
+ 		he_ltf = mask->control[band].he_ltf;
+-		fixed_he_ltf = he_ltf != GENMASK(7, 0);
+-		if (!fixed_he_ltf)
+-			he_ltf = NL80211_RATE_INFO_HE_2XLTF;
++		fixed_gi = gi != GENMASK(7, 0) || he_ltf != GENMASK(7, 0);
++		fixed_he_ltf = fixed_gi;
++		mt76_connac_he_gi_ltf_fill(&gi, &he_ltf,
++					   &sta->deflink.he_cap.he_cap_elem);
+ 	} else if (phy.type >= MT_PHY_TYPE_HT) {
+ 		fixed_gi = mask->control[band].gi != NL80211_TXRATE_DEFAULT_GI;
+ 		if (fixed_gi)

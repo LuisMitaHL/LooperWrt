@@ -1,0 +1,116 @@
+From 329a29d2d28177656cbfd41ac2060901cf6aeab8 Mon Sep 17 00:00:00 2001
+From: Felix Fietkau <nbd@nbd.name>
+Date: Sun, 22 Nov 2026 17:54:32 +0100
+Subject: [PATCH] wifi: mt76: mt7915: end only the countdown of the BSS that
+ the event names
+
+The CSA and BCC end events of the firmware carry the own MAC index of
+the BSS whose countdown ended. Yet mt7915_mcu_csa_finish() and
+mt7915_mcu_cca_finish() end the countdown of every interface of the
+band that runs one. Commit b6d20ce433c9 ("mt76: mt7915: fix CSA
+notification for DBDC") added the index to the CSA event and never read
+it. Where two BSSes of one band count down, the end of the shorter
+countdown thus switches the other BSS early.
+
+End only the countdown of the interface whose own MAC index the event
+names.
+
+Fixes: e57b7901469f ("mt76: add mac80211 driver for MT7915 PCIe-based chipsets")
+Fixes: b4b9f0a32d31 ("mt76: mt7915: introduce bss coloring support")
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ mt7915/mcu.c | 40 ++++++++++++++++++++++++++--------------
+ 1 file changed, 26 insertions(+), 14 deletions(-)
+
+diff --git a/mt7915/mcu.c b/mt7915/mcu.c
+index 92085ff8..dba7ad3c 100644
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -255,22 +255,39 @@ int mt7915_mcu_wa_cmd(struct mt7915_dev *dev, int cmd, u32 a1, u32 a2, u32 a3)
+ 	return mt76_mcu_send_msg(&dev->mt76, cmd, &req, sizeof(req), false);
+ }
+ 
++struct mt7915_mcu_cntdwn_data {
++	u8 omac_idx;
++	bool csa;
++};
++
+ static void
+-mt7915_mcu_csa_finish(void *priv, u8 *mac, struct ieee80211_vif *vif)
++mt7915_mcu_cntdwn_finish(void *priv, u8 *mac, struct ieee80211_vif *vif)
+ {
+-	if (!vif->bss_conf.csa_active || vif->type == NL80211_IFTYPE_STATION)
++	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
++	struct mt7915_mcu_cntdwn_data *data = priv;
++
++	if (vif->type == NL80211_IFTYPE_STATION ||
++	    mvif->mt76.omac_idx != data->omac_idx)
+ 		return;
+ 
+-	ieee80211_csa_finish(vif, 0);
++	if (data->csa && vif->bss_conf.csa_active)
++		ieee80211_csa_finish(vif, 0);
++	else if (!data->csa && vif->bss_conf.color_change_active)
++		ieee80211_color_change_finish(vif, 0);
+ }
+ 
+ static void
+ mt7915_mcu_rx_csa_notify(struct mt7915_dev *dev, struct sk_buff *skb)
+ {
+ 	struct mt76_phy *mphy = &dev->mt76.phy;
++	struct mt7915_mcu_cntdwn_data data;
+ 	struct mt7915_mcu_csa_notify *c;
+ 
+ 	c = (struct mt7915_mcu_csa_notify *)skb->data;
++	data = (struct mt7915_mcu_cntdwn_data){
++		.omac_idx = c->omac_idx,
++		.csa = true,
++	};
+ 
+ 	if (c->band_idx > MT_BAND1)
+ 		return;
+@@ -281,7 +298,7 @@ mt7915_mcu_rx_csa_notify(struct mt7915_dev *dev, struct sk_buff *skb)
+ 
+ 	ieee80211_iterate_active_interfaces_atomic(mphy->hw,
+ 			IEEE80211_IFACE_ITER_RESUME_ALL,
+-			mt7915_mcu_csa_finish, mphy->hw);
++			mt7915_mcu_cntdwn_finish, &data);
+ }
+ 
+ static void
+@@ -376,22 +393,17 @@ mt7915_mcu_rx_log_message(struct mt7915_dev *dev, struct sk_buff *skb)
+ 	wiphy_info(mt76_hw(dev)->wiphy, "%s: %.*s", type, len, data);
+ }
+ 
+-static void
+-mt7915_mcu_cca_finish(void *priv, u8 *mac, struct ieee80211_vif *vif)
+-{
+-	if (!vif->bss_conf.color_change_active || vif->type == NL80211_IFTYPE_STATION)
+-		return;
+-
+-	ieee80211_color_change_finish(vif, 0);
+-}
+-
+ static void
+ mt7915_mcu_rx_bcc_notify(struct mt7915_dev *dev, struct sk_buff *skb)
+ {
+ 	struct mt76_phy *mphy = &dev->mt76.phy;
++	struct mt7915_mcu_cntdwn_data data;
+ 	struct mt7915_mcu_bcc_notify *b;
+ 
+ 	b = (struct mt7915_mcu_bcc_notify *)skb->data;
++	data = (struct mt7915_mcu_cntdwn_data){
++		.omac_idx = b->omac_idx,
++	};
+ 
+ 	if (b->band_idx > MT_BAND1)
+ 		return;
+@@ -402,7 +414,7 @@ mt7915_mcu_rx_bcc_notify(struct mt7915_dev *dev, struct sk_buff *skb)
+ 
+ 	ieee80211_iterate_active_interfaces_atomic(mphy->hw,
+ 			IEEE80211_IFACE_ITER_RESUME_ALL,
+-			mt7915_mcu_cca_finish, mphy->hw);
++			mt7915_mcu_cntdwn_finish, &data);
+ }
+ 
+ static void

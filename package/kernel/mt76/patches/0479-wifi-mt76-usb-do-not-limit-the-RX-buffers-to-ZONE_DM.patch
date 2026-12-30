@@ -1,0 +1,93 @@
+From cf70961403646398fbf658cba2b2ee0609d9e550 Mon Sep 17 00:00:00 2001
+From: Bryam Vargas <hexlabsecurity@proton.me>
+Date: Sun, 13 Dec 2026 08:48:57 -0500
+Subject: [PATCH] wifi: mt76: usb: do not limit the RX buffers to ZONE_DMA32
+
+Since commit a9730354ca26 ("wifi: mt76: use GFP_DMA32 for page_pool
+buffer allocation"), mt76_get_page_pool_buf() asks for GFP_DMA32 for
+every caller, USB included. The flag was added for WED offloading,
+which is mmio only. The USB page pools do no DMA mapping: the USB core
+maps the buffers for the host controller, through the IOMMU, or through
+swiotlb when the controller cannot reach them, as it does for the TX
+skbs. With the flag the RX buffers can only come from ZONE_DMA32 and
+ZONE_DMA, so on a machine with memory above 4 GiB the atomic allocation
+fails when those two are low, however much is free in the other zones.
+
+Allocate the USB RX buffers with page_pool_dev_alloc_frag(), as before
+that commit. mt76_get_page_pool_buf() and its other callers are not
+changed.
+
+Fixes: a9730354ca26 ("wifi: mt76: use GFP_DMA32 for page_pool buffer allocation")
+Cc: stable@vger.kernel.org
+Signed-off-by: Bryam Vargas <hexlabsecurity@proton.me>
+Link: https://patch.msgid.link/20261213-b4-disp-dc649372-v1-6-3dd14fffb92b@proton.me
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ usb.c | 25 +++++++++++++++++++------
+ 1 file changed, 19 insertions(+), 6 deletions(-)
+
+diff --git a/usb.c b/usb.c
+index ddbbf2a2..ac7ef292 100644
+--- a/usb.c
++++ b/usb.c
+@@ -316,6 +316,18 @@ mt76u_set_endpoints(struct usb_interface *intf,
+ 	return 0;
+ }
+ 
++/* The USB core maps the buffers for the host controller: no zone limit */
++static void *mt76u_rx_get_buf(struct mt76_queue *q, u32 *offset)
++{
++	struct page *page;
++
++	page = page_pool_dev_alloc_frag(q->page_pool, offset, q->buf_size);
++	if (!page)
++		return NULL;
++
++	return page_address(page) + *offset;
++}
++
+ static int
+ mt76u_fill_rx_sg(struct mt76_dev *dev, struct mt76_queue *q, struct urb *urb,
+ 		 int nsgs)
+@@ -324,9 +336,9 @@ mt76u_fill_rx_sg(struct mt76_dev *dev, struct mt76_queue *q, struct urb *urb,
+ 
+ 	for (i = 0; i < nsgs; i++) {
+ 		void *data;
+-		int offset;
++		u32 offset;
+ 
+-		data = mt76_get_page_pool_buf(q, &offset, q->buf_size);
++		data = mt76u_rx_get_buf(q, &offset);
+ 		if (!data)
+ 			break;
+ 
+@@ -355,13 +367,13 @@ mt76u_refill_rx(struct mt76_dev *dev, struct mt76_queue *q,
+ 		struct urb *urb, int nsgs)
+ {
+ 	enum mt76_rxq_id qid = q - &dev->q_rx[MT_RXQ_MAIN];
+-	int offset;
++	u32 offset;
+ 
+ 	if (qid == MT_RXQ_MAIN && dev->usb.sg_en)
+ 		return mt76u_fill_rx_sg(dev, q, urb, nsgs);
+ 
+ 	urb->transfer_buffer_length = q->buf_size;
+-	urb->transfer_buffer = mt76_get_page_pool_buf(q, &offset, q->buf_size);
++	urb->transfer_buffer = mt76u_rx_get_buf(q, &offset);
+ 
+ 	return urb->transfer_buffer ? 0 : -ENOMEM;
+ }
+@@ -513,10 +525,11 @@ mt76u_build_rx_skb(struct mt76_dev *dev, void *data,
+ static int
+ mt76u_rx_get_bufs(struct mt76_queue *q, void **bufs, int nbufs)
+ {
+-	int i, offset;
++	u32 offset;
++	int i;
+ 
+ 	for (i = 0; i < nbufs; i++) {
+-		bufs[i] = mt76_get_page_pool_buf(q, &offset, q->buf_size);
++		bufs[i] = mt76u_rx_get_buf(q, &offset);
+ 		if (!bufs[i])
+ 			goto error;
+ 	}

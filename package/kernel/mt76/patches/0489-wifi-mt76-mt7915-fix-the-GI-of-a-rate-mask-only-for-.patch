@@ -1,0 +1,74 @@
+From 2f358e4497f6c9e024dffb6075eee3456750cca6 Mon Sep 17 00:00:00 2001
+From: Felix Fietkau <nbd@nbd.name>
+Date: Sun, 13 Dec 2026 14:09:26 +0100
+Subject: [PATCH] wifi: mt76: mt7915: fix the GI of a rate mask only for the
+ station mode
+
+mt7915_mcu_add_rate_ctrl_fixed() sends RATE_PARAM_FIXED_GI when the
+rate mask sets either the HT/VHT or the HE guard interval, whatever the
+mode of the station. A mask that sets only the HE guard interval thus
+also fixes the guard interval of an HT or VHT station, and a mask that
+sets only the HT/VHT guard interval fixes it for an HE station, each
+with a value that the mask does not give for that mode. Rate control
+can then no longer choose the guard interval of that station.
+
+Fix the guard interval only where the mask sets it for the mode of the
+station: the HE guard interval for an HE station, the HT/VHT guard
+interval for any other station.
+
+Fixes: 70fd1333cd32 ("mt76: mt7915: rework .set_bitrate_mask() to support more options")
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ mt7915/mcu.c | 19 ++++++++++---------
+ 1 file changed, 10 insertions(+), 9 deletions(-)
+
+diff --git a/mt7915/mcu.c b/mt7915/mcu.c
+index 35bf1fe1..9daab5bf 100644
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -1565,9 +1565,9 @@ mt7915_mcu_add_rate_ctrl_fixed(struct mt7915_dev *dev,
+ 	struct sta_phy phy = {};
+ 	u8 gi = 0, he_ltf = 0;
+ 	int ret, nrates = 0;
+-	bool ldpc = false;
++	bool fixed_gi, ldpc = false;
+ 
+-#define __sta_phy_bitrate_mask_check(_mcs, _ht)					\
++#define __sta_phy_bitrate_mask_check(_mcs, _ht)				\
+ 	do {									\
+ 		u8 i;								\
+ 		for (i = 0; i < ARRAY_SIZE(mask->control[band]._mcs); i++) {	\
+@@ -1615,15 +1615,18 @@ mt7915_mcu_add_rate_ctrl_fixed(struct mt7915_dev *dev,
+ 
+ 	if (he) {
+ 		gi = mask->control[band].he_gi;
+-		if (gi == GENMASK(7, 0))
++		fixed_gi = gi != GENMASK(7, 0);
++		if (!fixed_gi)
+ 			gi = NL80211_RATE_INFO_HE_GI_0_8;
+ 		he_ltf = mask->control[band].he_ltf;
+ 		if (he_ltf == GENMASK(7, 0))
+ 			he_ltf = NL80211_RATE_INFO_HE_2XLTF;
+-	} else if (mask->control[band].gi == NL80211_TXRATE_DEFAULT_GI) {
+-		gi = mt7915_mcu_sta_sgi(sta);
+ 	} else {
+-		gi = mask->control[band].gi == NL80211_TXRATE_FORCE_SGI;
++		fixed_gi = mask->control[band].gi != NL80211_TXRATE_DEFAULT_GI;
++		if (fixed_gi)
++			gi = mask->control[band].gi == NL80211_TXRATE_FORCE_SGI;
++		else
++			gi = mt7915_mcu_sta_sgi(sta);
+ 	}
+ 	mt7915_mcu_sta_phy_fill(&phy, he, gi, he_ltf, ldpc);
+ 
+@@ -1643,9 +1646,7 @@ mt7915_mcu_add_rate_ctrl_fixed(struct mt7915_dev *dev,
+ 	}
+ 
+ 	/* fixed GI */
+-	if (mask->control[band].gi != NL80211_TXRATE_DEFAULT_GI ||
+-	    mask->control[band].he_gi != GENMASK(7, 0)) {
+-		struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
++	if (fixed_gi) {
+ 		u32 addr;
+ 
+ 		/* firmware updates only TXCMD but doesn't take WTBL into

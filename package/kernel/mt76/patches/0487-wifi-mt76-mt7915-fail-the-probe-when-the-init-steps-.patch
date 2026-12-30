@@ -1,0 +1,42 @@
+From 8cb108482f90a62f59cbde0f629a28c0aede3264 Mon Sep 17 00:00:00 2001
+From: Felix Fietkau <nbd@nbd.name>
+Date: Mon, 14 Dec 2026 04:24:18 +0100
+Subject: [PATCH] wifi: mt76: mt7915: fail the probe when the init steps fail
+
+mt7915_register_device() sends the EEPROM buffer and sets up
+beamforming before mt76_register_device(), but ignores the result of
+mt7915_mcu_set_eeprom() and mt7915_txbf_init(). A firmware that does not
+answer either command leaves a registered wiphy on a device that is not set
+up.
+
+Fail the probe when either step fails, like mt7915_mac_restart() does
+for the EEPROM buffer.
+
+Fixes: 8f6658839c64 ("wifi: mt76: mt7915: run the init steps before the wiphy is registered")
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ mt7915/init.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/mt7915/init.c b/mt7915/init.c
+index 1105369f..8f57ab9e 100644
+--- a/mt7915/init.c
++++ b/mt7915/init.c
+@@ -1260,9 +1260,15 @@ int mt7915_register_device(struct mt7915_dev *dev)
+ 	if (ret)
+ 		goto free_phy2;
+ 
+-	mt7915_mcu_set_eeprom(dev);
++	ret = mt7915_mcu_set_eeprom(dev);
++	if (ret)
++		goto stop_hw;
++
+ 	mt7915_mac_init(dev);
+-	mt7915_txbf_init(dev);
++
++	ret = mt7915_txbf_init(dev);
++	if (ret)
++		goto stop_hw;
+ 
+ 	mt7915_init_wiphy(&dev->phy);
+ 

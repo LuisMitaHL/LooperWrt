@@ -1,0 +1,177 @@
+From 02955b41762ca106a6af2bd598210e7bdb56d6ea Mon Sep 17 00:00:00 2001
+From: Felix Fietkau <nbd@nbd.name>
+Date: Mon, 23 Nov 2026 07:36:32 +0100
+Subject: [PATCH] wifi: mt76: put the off-channel link of a scan or ROC after a
+ reset
+
+A scan or ROC that ends while MT76_MCU_RESET is set puts its off-channel
+link at once. The teardown commands fail under the bit, and mt7996
+starts a full reset for each state command that an MCU reset refused.
+mt7996 ends scans and ROCs in its L1 recovery with the bit set, so an L1
+recovery during a scan or ROC ends in a full reset.
+
+Keep such a link on its phy, and let the driver put it once commands
+reach the firmware. A full reset frees the kept links, and a vif that
+goes away puts its own.
+
+Fixes: b36d55610215 ("wifi: mt76: abort scan/roc on hw restart")
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ channel.c    | 46 +++++++++++++++++++++++++++++++++++++++++++++-
+ mac80211.c   | 10 ++++++++++
+ mt76.h       |  9 +++++++++
+ mt7996/mac.c |  3 +++
+ scan.c       |  2 +-
+ 5 files changed, 68 insertions(+), 2 deletions(-)
+
+diff --git a/channel.c b/channel.c
+index a94d1743..cfc772b4 100644
+--- a/channel.c
++++ b/channel.c
+@@ -319,6 +319,50 @@ void mt76_put_vif_phy_link(struct mt76_phy *phy, struct ieee80211_vif *vif,
+ 	kfree_rcu(mlink, rcu_head);
+ }
+ 
++/* the firmware keeps the BSS and the own MAC entry of a link across a recovery */
++void mt76_release_vif_phy_link(struct mt76_phy *phy, struct ieee80211_vif *vif,
++			       struct mt76_vif_link *mlink)
++{
++	struct mt76_dev *dev = phy->dev;
++
++	if (IS_ERR_OR_NULL(mlink) || !mlink->offchannel)
++		return;
++
++	if (test_bit(MT76_MCU_RESET, &dev->phy.state) &&
++	    !WARN_ON_ONCE(phy->kept_link.mlink)) {
++		phy->kept_link.vif = vif;
++		phy->kept_link.mlink = mlink;
++		return;
++	}
++
++	mt76_put_vif_phy_link(phy, vif, mlink);
++}
++
++void mt76_put_kept_link(struct mt76_phy *phy)
++{
++	struct mt76_vif_link *mlink = phy->kept_link.mlink;
++	struct ieee80211_vif *vif = phy->kept_link.vif;
++
++	if (!mlink)
++		return;
++
++	phy->kept_link.vif = NULL;
++	phy->kept_link.mlink = NULL;
++	mt76_put_vif_phy_link(phy, vif, mlink);
++}
++
++void mt76_put_kept_links(struct mt76_dev *dev)
++{
++	int i;
++
++	lockdep_assert_held(&dev->mutex);
++
++	for (i = 0; i < ARRAY_SIZE(dev->phys); i++)
++		if (dev->phys[i])
++			mt76_put_kept_link(dev->phys[i]);
++}
++EXPORT_SYMBOL_GPL(mt76_put_kept_links);
++
+ void mt76_roc_complete(struct mt76_phy *phy)
+ {
+ 	struct mt76_vif_link *mlink = phy->roc_link;
+@@ -334,7 +378,7 @@ void mt76_roc_complete(struct mt76_phy *phy)
+ 		__mt76_set_channel(phy, &phy->main_chandef, false);
+ 		mt76_offchannel_notify(phy, false);
+ 	}
+-	mt76_put_vif_phy_link(phy, phy->roc_vif, phy->roc_link);
++	mt76_release_vif_phy_link(phy, phy->roc_vif, mlink);
+ 	phy->roc_vif = NULL;
+ 	phy->roc_link = NULL;
+ 	if (!test_bit(MT76_MCU_RESET, &dev->phy.state))
+diff --git a/mac80211.c b/mac80211.c
+index e7d25403..7f84f124 100644
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -2254,11 +2254,21 @@ void mt76_vif_cleanup(struct mt76_dev *dev, struct ieee80211_vif *vif)
+ {
+ 	struct mt76_vif_link *mlink = (struct mt76_vif_link *)vif->drv_priv;
+ 	struct mt76_vif_data *mvif = mlink->mvif;
++	struct mt76_phy *phy;
++	int i;
+ 
+ 	rcu_assign_pointer(mvif->link[0], NULL);
+ 	mt76_abort_scan(dev);
+ 	if (mvif->roc_phy && mvif->roc_phy->roc_vif == vif)
+ 		mt76_abort_roc(mvif->roc_phy);
++
++	mutex_lock(&dev->mutex);
++	for (i = 0; i < ARRAY_SIZE(dev->phys); i++) {
++		phy = dev->phys[i];
++		if (phy && phy->kept_link.vif == vif)
++			mt76_put_kept_link(phy);
++	}
++	mutex_unlock(&dev->mutex);
+ }
+ EXPORT_SYMBOL_GPL(mt76_vif_cleanup);
+ 
+diff --git a/mt76.h b/mt76.h
+index bc10bbcb..a4fa5b74 100644
+--- a/mt76.h
++++ b/mt76.h
+@@ -911,6 +911,11 @@ struct mt76_phy {
+ 	struct ieee80211_vif *roc_vif;
+ 	struct mt76_vif_link *roc_link;
+ 
++	struct {
++		struct ieee80211_vif *vif;
++		struct mt76_vif_link *mlink;
++	} kept_link;
++
+ 	struct mt76_chanctx *chanctx;
+ 
+ 	struct mt76_channel_state *chan_state;
+@@ -1922,6 +1927,10 @@ struct mt76_vif_link *mt76_get_vif_phy_link(struct mt76_phy *phy,
+ 					    struct ieee80211_vif *vif);
+ void mt76_put_vif_phy_link(struct mt76_phy *phy, struct ieee80211_vif *vif,
+ 			   struct mt76_vif_link *mlink);
++void mt76_release_vif_phy_link(struct mt76_phy *phy, struct ieee80211_vif *vif,
++			       struct mt76_vif_link *mlink);
++void mt76_put_kept_link(struct mt76_phy *phy);
++void mt76_put_kept_links(struct mt76_dev *dev);
+ void mt76_offchannel_notify(struct mt76_phy *phy, bool offchannel);
+ 
+ /* usb */
+diff --git a/mt7996/mac.c b/mt7996/mac.c
+index e8a271db..52c989e7 100644
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -2503,6 +2503,7 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
+ 	mt76_abort_scan(&dev->mt76);
+ 
+ 	mutex_lock(&dev->mt76.mutex);
++	mt76_put_kept_links(&dev->mt76);
+ 	for (i = 0; i < 10; i++) {
+ 		if (!mt7996_mac_restart(dev))
+ 			break;
+@@ -2699,6 +2700,8 @@ void mt7996_mac_reset_work(struct work_struct *work)
+ 	napi_schedule(&dev->mt76.tx_napi);
+ 	local_bh_enable();
+ 
++	mt76_put_kept_links(&dev->mt76);
++
+ 	ieee80211_wake_queues(hw);
+ 	mt7996_update_beacons(dev);
+ 
+diff --git a/scan.c b/scan.c
+index 4a0aa03a..0c85f4e5 100644
+--- a/scan.c
++++ b/scan.c
+@@ -24,7 +24,7 @@ static void mt76_scan_complete(struct mt76_dev *dev, bool abort)
+ 		if (offchannel)
+ 			mt76_offchannel_notify(phy, false);
+ 	}
+-	mt76_put_vif_phy_link(phy, dev->scan.vif, dev->scan.mlink);
++	mt76_release_vif_phy_link(phy, dev->scan.vif, dev->scan.mlink);
+ 	memset(&dev->scan, 0, sizeof(dev->scan));
+ 	if (!test_bit(MT76_MCU_RESET, &dev->phy.state))
+ 		ieee80211_scan_completed(phy->hw, &info);

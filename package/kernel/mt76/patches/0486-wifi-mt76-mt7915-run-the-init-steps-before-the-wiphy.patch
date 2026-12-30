@@ -1,0 +1,159 @@
+From ac12dd8a8275f436cbe6ece3a232e6f42c63d2f1 Mon Sep 17 00:00:00 2001
+From: Felix Fietkau <nbd@nbd.name>
+Date: Sun, 13 Dec 2026 22:48:19 +0100
+Subject: [PATCH] wifi: mt76: mt7915: run the init steps before the wiphy is
+ registered
+
+mt7915_register_device() queues init_work, which sends the EEPROM
+buffer to the firmware and sets up the MAC and beamforming, only after
+mt76_register_device() and the extension phy registered their wiphys.
+User space can bring an interface up in that window. flush_work() in
+mt7915_start() then returns at once for the work that is not queued
+yet, and mt7915_run() configures a device that is not set up, which was
+reported to end in MCU message timeouts.
+
+Run the init steps in mt7915_register_device() before the wiphy is
+registered, as mt7915_mac_restart() runs them. This also covers ops
+such as mt7915_set_rts_threshold() that send MCU commands without a
+start. Keep the LED mux setup after the registration, since
+mt76_led_init() sets the LED pin there, and the mux setup reads it.
+
+Fixes: e57b7901469f ("mt76: add mac80211 driver for MT7915 PCIe-based chipsets")
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ mt7915/init.c   | 25 +++++++------------------
+ mt7915/mac.c    |  1 +
+ mt7915/main.c   |  2 --
+ mt7915/mt7915.h |  2 +-
+ 4 files changed, 9 insertions(+), 21 deletions(-)
+
+diff --git a/mt7915/init.c b/mt7915/init.c
+index 208cf3e9..1105369f 100644
+--- a/mt7915/init.c
++++ b/mt7915/init.c
+@@ -562,8 +562,7 @@ mt7915_mac_init_band(struct mt7915_dev *dev, u8 band)
+ 		mt76_set(dev, MT_AGG_ACR4(band), MT_AGG_ACR_PPDU_TXS2H);
+ }
+ 
+-static void
+-mt7915_init_led_mux(struct mt7915_dev *dev)
++void mt7915_init_led_mux(struct mt7915_dev *dev)
+ {
+ 	if (!IS_ENABLED(CONFIG_MT76_LEDS))
+ 		return;
+@@ -654,7 +653,6 @@ void mt7915_mac_init(struct mt7915_dev *dev)
+ 	for (i = 0; i < 2; i++)
+ 		mt7915_mac_init_band(dev, i);
+ 
+-	mt7915_init_led_mux(dev);
+ }
+ 
+ int mt7915_txbf_init(struct mt7915_dev *dev)
+@@ -745,16 +743,6 @@ unreg:
+ 	return ret;
+ }
+ 
+-static void mt7915_init_work(struct work_struct *work)
+-{
+-	struct mt7915_dev *dev = container_of(work, struct mt7915_dev,
+-				 init_work);
+-
+-	mt7915_mcu_set_eeprom(dev);
+-	mt7915_mac_init(dev);
+-	mt7915_txbf_init(dev);
+-}
+-
+ void mt7915_wfsys_reset(struct mt7915_dev *dev)
+ {
+ #define MT_MCU_DUMMY_RANDOM	GENMASK(15, 0)
+@@ -858,8 +846,6 @@ mt7915_init_hardware(struct mt7915_dev *dev, struct mt7915_phy *phy2)
+ 	mt76_wr(dev, MT_INT_MASK_CSR, 0);
+ 	mt76_wr(dev, MT_INT_SOURCE_CSR, ~0);
+ 
+-	INIT_WORK(&dev->init_work, mt7915_init_work);
+-
+ 	ret = mt7915_dma_init(dev, phy2);
+ 	if (ret)
+ 		return ret;
+@@ -1274,6 +1260,10 @@ int mt7915_register_device(struct mt7915_dev *dev)
+ 	if (ret)
+ 		goto free_phy2;
+ 
++	mt7915_mcu_set_eeprom(dev);
++	mt7915_mac_init(dev);
++	mt7915_txbf_init(dev);
++
+ 	mt7915_init_wiphy(&dev->phy);
+ 
+ #ifdef CONFIG_NL80211_TESTMODE
+@@ -1285,6 +1275,8 @@ int mt7915_register_device(struct mt7915_dev *dev)
+ 	if (ret)
+ 		goto stop_hw;
+ 
++	mt7915_init_led_mux(dev);
++
+ 	ret = mt7915_thermal_init(&dev->phy);
+ 	if (ret)
+ 		goto unreg_dev;
+@@ -1295,8 +1287,6 @@ int mt7915_register_device(struct mt7915_dev *dev)
+ 			goto unreg_thermal;
+ 	}
+ 
+-	ieee80211_queue_work(mt76_hw(dev), &dev->init_work);
+-
+ 	mt7915_set_hw_init_done(dev, true);
+ 
+ 	ret = mt7915_init_debugfs(&dev->phy);
+@@ -1311,7 +1301,6 @@ int mt7915_register_device(struct mt7915_dev *dev)
+ 
+ unreg_ext_phy:
+ 	mt7915_set_hw_init_done(dev, false);
+-	cancel_work_sync(&dev->init_work);
+ 	cancel_work_sync(&dev->dump_work);
+ 	cancel_work_sync(&dev->reset_work);
+ 	if (phy2) {
+diff --git a/mt7915/mac.c b/mt7915/mac.c
+index 06d1e070..594e72d2 100644
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -1432,6 +1432,7 @@ mt7915_mac_restart(struct mt7915_dev *dev)
+ 		goto out;
+ 
+ 	mt7915_mac_init(dev);
++	mt7915_init_led_mux(dev);
+ 	mt7915_init_txpower(&dev->phy);
+ 	mt7915_init_txpower(phy2);
+ 	ret = mt7915_txbf_init(dev);
+diff --git a/mt7915/main.c b/mt7915/main.c
+index 56362651..119cbf18 100644
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -101,8 +101,6 @@ static int mt7915_start(struct ieee80211_hw *hw)
+ 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
+ 	int ret;
+ 
+-	flush_work(&dev->init_work);
+-
+ 	mutex_lock(&dev->mt76.mutex);
+ 	ret = mt7915_run(hw);
+ 	mutex_unlock(&dev->mt76.mutex);
+diff --git a/mt7915/mt7915.h b/mt7915/mt7915.h
+index fc6355e4..f817f8bc 100644
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -273,7 +273,6 @@ struct mt7915_dev {
+ 	u16 chainshift;
+ 	u32 hif_idx;
+ 
+-	struct work_struct init_work;
+ 	struct work_struct rc_work;
+ 	struct work_struct dump_work;
+ 	struct work_struct reset_work;
+@@ -607,6 +606,7 @@ void mt7915_memcpy_fromio(struct mt7915_dev *dev, void *buf, u32 offset,
+ 			  size_t len);
+ 
+ void mt7915_mac_init(struct mt7915_dev *dev);
++void mt7915_init_led_mux(struct mt7915_dev *dev);
+ u32 mt7915_mac_wtbl_lmac_addr(struct mt7915_dev *dev, u16 wcid, u8 dw);
+ bool mt7915_mac_wtbl_update(struct mt7915_dev *dev, int idx, u32 mask);
+ void mt7915_mac_reset_counters(struct mt7915_phy *phy);

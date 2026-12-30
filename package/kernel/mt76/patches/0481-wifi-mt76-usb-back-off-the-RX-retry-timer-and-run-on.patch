@@ -1,0 +1,121 @@
+From 729505f2f6a522f4743d5104c633505998b8bcdf Mon Sep 17 00:00:00 2001
+From: Bryam Vargas <hexlabsecurity@proton.me>
+Date: Mon, 14 Dec 2026 11:56:22 -0500
+Subject: [PATCH] wifi: mt76: usb: back off the RX retry timer and run only the
+ refused queue
+
+The RX retry timer runs both RX queues each time it fires, and it is
+armed again for the next tick as long as the submit is refused. A
+submit can be refused on the MCU queue before the main queue is set up,
+and the timer then polls the main queue before its lock is initialized.
+While the error lasts, the timer causes a refused submit and a wake-up
+of the rx worker every other tick.
+
+Keep a bit per queue and run only the queue that had the refused
+submit. Double the delay each time the queue's first submit after a run
+of the timer is refused, up to HZ / 8. A submit refused while that
+queue's retry is still pending does not make the wait longer. Start
+over from the next tick when a submit goes through and when
+mt76u_resume_rx() sets the timer up again. Once the error is gone, a
+queue with no URB in flight waits at most about an eighth of a second
+for its retry.
+
+Fixes: 9812070fea25 ("wifi: mt76: usb: retry a refused RX submit from a timer")
+Cc: stable@vger.kernel.org # 7.3.x
+Signed-off-by: Bryam Vargas <hexlabsecurity@proton.me>
+Link: https://patch.msgid.link/20261214-b4-disp-1d84e865-v1-2-268c582a7712@proton.me
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ mt76.h |  2 ++
+ usb.c  | 33 ++++++++++++++++++++++++++++-----
+ 2 files changed, 30 insertions(+), 5 deletions(-)
+
+diff --git a/mt76.h b/mt76.h
+index 805969b0..bc10bbcb 100644
+--- a/mt76.h
++++ b/mt76.h
+@@ -697,6 +697,8 @@ struct mt76_usb {
+ 	struct mt76_worker status_worker;
+ 	struct mt76_worker rx_worker;
+ 	struct timer_list rx_retry;
++	unsigned long rx_retry_mask;	/* the queues the timer has to run */
++	unsigned long rx_retry_delay[__MT_RXQ_MAX];	/* in jiffies */
+ 	struct mutex rx_mutex;	/* RX stop and resume; protects rx_stopped */
+ 	bool rx_stopped;
+ 
+diff --git a/usb.c b/usb.c
+index e53c8ccb..eefbd658 100644
+--- a/usb.c
++++ b/usb.c
+@@ -10,6 +10,7 @@
+ 
+ #define MT_VEND_REQ_MAX_RETRY	10
+ #define MT_VEND_REQ_TOUT_MS	300
++#define MT76U_RX_RETRY_MAX	(HZ / 8)
+ 
+ static bool disable_usb_sg;
+ module_param_named(disable_usb_sg, disable_usb_sg, bool, 0644);
+@@ -667,12 +668,16 @@ mt76u_submit_rx_buf(struct mt76_dev *dev, enum mt76_rxq_id qid,
+ 	return usb_submit_urb(urb, GFP_ATOMIC);
+ }
+ 
++/* Run only the queue that had a submit refused: the other one may not be set
++ * up yet, and it has nothing to do.
++ */
+ static void mt76u_rx_retry(struct timer_list *t)
+ {
+ 	struct mt76_usb *usb = timer_container_of(usb, t, rx_retry);
+-	struct mt76_dev *dev = container_of(usb, struct mt76_dev, usb);
+ 
+-	mt76_worker_schedule(&usb->rx_worker);
++	if (test_and_clear_bit(MT_RXQ_MAIN, &usb->rx_retry_mask) |
++	    test_and_clear_bit(MT_RXQ_MCU, &usb->rx_retry_mask))
++		mt76_worker_schedule(&usb->rx_worker);
+ }
+ 
+ /* q->head waits for a URB that was not submitted, so it has to go out before
+@@ -698,8 +703,23 @@ mt76u_requeue_rx_entry(struct mt76_dev *dev, struct mt76_queue *q,
+ 	q->queued++;
+ 	spin_unlock_irqrestore(&q->lock, flags);
+ 
+-	if (err == -ENOMEM || err == -EAGAIN)
+-		mod_timer(&dev->usb.rx_retry, jiffies + 1);
++	if (err == -ENOMEM || err == -EAGAIN) {
++		int qid = q - &dev->q_rx[MT_RXQ_MAIN];
++		unsigned long delay = dev->usb.rx_retry_delay[qid];
++
++		/* The next tick, then twice as long each time the first submit
++		 * after a run of the timer is refused. A submit refused while
++		 * the timer is still pending for this queue does not make the
++		 * wait longer.
++		 */
++		if (!test_and_set_bit(qid, &dev->usb.rx_retry_mask) || !delay) {
++			delay = clamp_t(unsigned long, 2 * delay, 1,
++					MT76U_RX_RETRY_MAX);
++			dev->usb.rx_retry_delay[qid] = delay;
++		}
++
++		timer_reduce(&dev->usb.rx_retry, jiffies + delay);
++	}
+ }
+ 
+ static void
+@@ -719,6 +739,7 @@ mt76u_process_rx_queue(struct mt76_dev *dev, struct mt76_queue *q)
+ 			mt76u_requeue_rx_entry(dev, q, urb, err);
+ 			break;
+ 		}
++		dev->usb.rx_retry_delay[qid] = 0;
+ 	}
+ 	if (qid == MT_RXQ_MAIN) {
+ 		local_bh_disable();
+@@ -877,7 +898,9 @@ int mt76u_resume_rx(struct mt76_dev *dev)
+ 	 */
+ 	__mt76u_stop_rx(dev);
+ 
+-	/* The timer is shut down here */
++	/* The timer is shut down here; the backoff starts over too */
++	dev->usb.rx_retry_mask = 0;
++	memset(dev->usb.rx_retry_delay, 0, sizeof(dev->usb.rx_retry_delay));
+ 	timer_setup(&dev->usb.rx_retry, mt76u_rx_retry, 0);
+ 
+ 	/* Unpoison every queue first, so that a failed submit leaves the

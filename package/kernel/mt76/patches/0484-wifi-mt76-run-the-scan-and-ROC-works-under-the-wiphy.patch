@@ -1,0 +1,210 @@
+From 8964cb3199820b593fb4c86a120a4c87ed259bc0 Mon Sep 17 00:00:00 2001
+From: Felix Fietkau <nbd@nbd.name>
+Date: Mon, 23 Nov 2026 09:32:55 +0100
+Subject: [PATCH] wifi: mt76: run the scan and ROC works under the wiphy lock
+
+The scan work and the ROC end work take only dev->mutex. Their channel
+changes can upload the beacons of the band, which reads each link_conf
+under neither the wiphy lock nor RCU. An off-channel scan dwell next to
+a beaconing interface thus gives a suspicious RCU usage report.
+
+Run both as wiphy works, like the software scan of mac80211, so that
+they take the wiphy lock before dev->mutex. An abort of a scan or ROC
+now needs the wiphy lock, so the reset works of mt7996 and mt7915 take
+it. The scan abort skips a band that does not scan, as that band can
+have a wiphy of its own.
+
+Fixes: f30906c55a40 ("wifi: mt76: mt7996: disable beacons when going offchannel")
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ channel.c    |  8 ++++----
+ mac80211.c   |  4 ++--
+ mt76.h       |  8 ++++----
+ mt7915/mac.c |  2 ++
+ mt7996/mac.c |  5 +++++
+ scan.c       | 12 +++++++-----
+ 6 files changed, 24 insertions(+), 15 deletions(-)
+
+diff --git a/channel.c b/channel.c
+index cfc772b4..d7683f16 100644
+--- a/channel.c
++++ b/channel.c
+@@ -385,7 +385,7 @@ void mt76_roc_complete(struct mt76_phy *phy)
+ 		ieee80211_remain_on_channel_expired(phy->hw);
+ }
+ 
+-void mt76_roc_complete_work(struct work_struct *work)
++void mt76_roc_complete_work(struct wiphy *wiphy, struct wiphy_work *work)
+ {
+ 	struct mt76_phy *phy = container_of(work, struct mt76_phy, roc_work.work);
+ 	struct mt76_dev *dev = phy->dev;
+@@ -399,7 +399,7 @@ void mt76_abort_roc(struct mt76_phy *phy)
+ {
+ 	struct mt76_dev *dev = phy->dev;
+ 
+-	cancel_delayed_work_sync(&phy->roc_work);
++	wiphy_delayed_work_cancel(phy->hw->wiphy, &phy->roc_work);
+ 
+ 	mutex_lock(&dev->mutex);
+ 	mt76_roc_complete(phy);
+@@ -454,8 +454,8 @@ int mt76_remain_on_channel(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 		goto out;
+ 	}
+ 	ieee80211_ready_on_channel(hw);
+-	ieee80211_queue_delayed_work(phy->hw, &phy->roc_work,
+-				     msecs_to_jiffies(duration));
++	wiphy_delayed_work_queue(phy->hw->wiphy, &phy->roc_work,
++				 msecs_to_jiffies(duration));
+ 
+ out:
+ 	mutex_unlock(&dev->mutex);
+diff --git a/mac80211.c b/mac80211.c
+index 7f84f124..cc00324f 100644
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -433,7 +433,7 @@ mt76_phy_init(struct mt76_phy *phy, struct ieee80211_hw *hw)
+ 	INIT_LIST_HEAD(&phy->tx_list);
+ 	for (i = 0; i < ARRAY_SIZE(phy->rx_amsdu); i++)
+ 		spin_lock_init(&phy->rx_amsdu[i].lock);
+-	INIT_DELAYED_WORK(&phy->roc_work, mt76_roc_complete_work);
++	wiphy_delayed_work_init(&phy->roc_work, mt76_roc_complete_work);
+ 
+ 	if ((void *)phy != hw->priv)
+ 		return 0;
+@@ -778,7 +778,7 @@ mt76_alloc_device(struct device *pdev, unsigned int size,
+ 	INIT_LIST_HEAD(&dev->txwi_cache);
+ 	INIT_LIST_HEAD(&dev->rxwi_cache);
+ 	dev->token_size = dev->drv->token_size;
+-	INIT_DELAYED_WORK(&dev->scan_work, mt76_scan_work);
++	wiphy_delayed_work_init(&dev->scan_work, mt76_scan_work);
+ 	spin_lock_init(&dev->scan_lock);
+ 
+ 	for (i = 0; i < ARRAY_SIZE(dev->q_rx); i++)
+diff --git a/mt76.h b/mt76.h
+index a4fa5b74..fc74d3a5 100644
+--- a/mt76.h
++++ b/mt76.h
+@@ -907,7 +907,7 @@ struct mt76_phy {
+ 	bool offchannel;
+ 	bool radar_enabled;
+ 
+-	struct delayed_work roc_work;
++	struct wiphy_delayed_work roc_work;
+ 	struct ieee80211_vif *roc_vif;
+ 	struct mt76_vif_link *roc_link;
+ 
+@@ -1053,7 +1053,7 @@ struct mt76_dev {
+ 
+ 	u32 rxfilter;
+ 
+-	struct delayed_work scan_work;
++	struct wiphy_delayed_work scan_work;
+ 	spinlock_t scan_lock;
+ 	struct {
+ 		struct cfg80211_scan_request *req;
+@@ -1918,9 +1918,9 @@ mt76_offchannel_chandef(struct mt76_phy *phy, struct ieee80211_channel *chan,
+ }
+ int mt76_set_channel(struct mt76_phy *phy, struct cfg80211_chan_def *chandef,
+ 		     bool offchannel);
+-void mt76_scan_work(struct work_struct *work);
++void mt76_scan_work(struct wiphy *wiphy, struct wiphy_work *work);
+ void mt76_abort_scan(struct mt76_dev *dev);
+-void mt76_roc_complete_work(struct work_struct *work);
++void mt76_roc_complete_work(struct wiphy *wiphy, struct wiphy_work *work);
+ void mt76_roc_complete(struct mt76_phy *phy);
+ void mt76_abort_roc(struct mt76_phy *phy);
+ struct mt76_vif_link *mt76_get_vif_phy_link(struct mt76_phy *phy,
+diff --git a/mt7915/mac.c b/mt7915/mac.c
+index 473983a1..06d1e070 100644
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -1503,7 +1503,9 @@ mt7915_mac_full_reset(struct mt7915_dev *dev)
+ 	if (ext_phy)
+ 		cancel_delayed_work_sync(&ext_phy->mac_work);
+ 
++	wiphy_lock(mt76_hw(dev)->wiphy);
+ 	mt76_abort_scan(&dev->mt76);
++	wiphy_unlock(mt76_hw(dev)->wiphy);
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+ 	for (i = 0; i < 10; i++) {
+diff --git a/mt7996/mac.c b/mt7996/mac.c
+index 52c989e7..fc33023e 100644
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -2500,7 +2500,9 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
+ 	mt7996_for_each_phy(dev, phy)
+ 		cancel_delayed_work_sync(&phy->mt76->mac_work);
+ 
++	wiphy_lock(hw->wiphy);
+ 	mt76_abort_scan(&dev->mt76);
++	wiphy_unlock(hw->wiphy);
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+ 	mt76_put_kept_links(&dev->mt76);
+@@ -2601,6 +2603,8 @@ void mt7996_mac_reset_work(struct work_struct *work)
+ 	set_bit(MT76_RESET, &dev->mphy.state);
+ 	set_bit(MT76_MCU_RESET, &dev->mphy.state);
+ 	wake_up(&dev->mt76.mcu.wait);
++
++	wiphy_lock(hw->wiphy);
+ 	mt76_abort_scan(&dev->mt76);
+ 
+ 	cancel_work_sync(&dev->wed_rro.work);
+@@ -2706,6 +2710,7 @@ void mt7996_mac_reset_work(struct work_struct *work)
+ 	mt7996_update_beacons(dev);
+ 
+ 	mutex_unlock(&dev->mt76.mutex);
++	wiphy_unlock(hw->wiphy);
+ 
+ 	mt7996_for_each_phy(dev, phy)
+ 		ieee80211_queue_delayed_work(hw, &phy->mt76->mac_work,
+diff --git a/scan.c b/scan.c
+index 0c85f4e5..5f5fa6b9 100644
+--- a/scan.c
++++ b/scan.c
+@@ -36,7 +36,9 @@ void mt76_abort_scan(struct mt76_dev *dev)
+ 	dev->scan.beacon_wait = false;
+ 	spin_unlock_bh(&dev->scan_lock);
+ 
+-	cancel_delayed_work_sync(&dev->scan_work);
++	lockdep_assert_wiphy(dev->phy.hw->wiphy);
++
++	wiphy_delayed_work_cancel(dev->phy.hw->wiphy, &dev->scan_work);
+ 	mt76_scan_complete(dev, true);
+ }
+ EXPORT_SYMBOL_GPL(mt76_abort_scan);
+@@ -106,13 +108,13 @@ void mt76_scan_rx_beacon(struct mt76_dev *dev, struct ieee80211_channel *chan)
+ 		goto out;
+ 
+ 	dev->scan.beacon_received = true;
+-	ieee80211_queue_delayed_work(phy->hw, &dev->scan_work, 0);
++	wiphy_delayed_work_queue(phy->hw->wiphy, &dev->scan_work, 0);
+ 
+ out:
+ 	spin_unlock(&dev->scan_lock);
+ }
+ 
+-void mt76_scan_work(struct work_struct *work)
++void mt76_scan_work(struct wiphy *wiphy, struct wiphy_work *work)
+ {
+ 	struct mt76_dev *dev = container_of(work, struct mt76_dev,
+ 					    scan_work.work);
+@@ -178,7 +180,7 @@ out:
+ 			         msecs_to_jiffies(req->duration +
+ 						  (req->duration >> 5)));
+ 
+-	ieee80211_queue_delayed_work(dev->phy.hw, &dev->scan_work, duration);
++	wiphy_delayed_work_queue(phy->hw->wiphy, &dev->scan_work, duration);
+ }
+ 
+ int mt76_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+@@ -215,7 +217,7 @@ int mt76_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 	dev->scan.phy = phy;
+ 	dev->scan.mlink = mlink;
+ 	set_bit(MT76_SCANNING, &phy->state);
+-	ieee80211_queue_delayed_work(dev->phy.hw, &dev->scan_work, 0);
++	wiphy_delayed_work_queue(phy->hw->wiphy, &dev->scan_work, 0);
+ 
+ out:
+ 	mutex_unlock(&dev->mutex);

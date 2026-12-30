@@ -1,0 +1,135 @@
+From 00a6dcd7b9b8c74be747ccb46400f69975a4f260 Mon Sep 17 00:00:00 2001
+From: Felix Fietkau <nbd@nbd.name>
+Date: Tue, 17 Nov 2026 23:39:51 +0100
+Subject: [PATCH] wifi: mt76: check a group frame only against the counters of
+ its key
+
+mt76_check_ccmp_pn() checks a group addressed frame on a wcid without
+group state against the per-TID counters of that wcid. Another key
+shares these counters: the pairwise key of the peer, or the group key
+that the interface sends under. The check thus depends on the PN of
+another key: it drops valid frames and can pass replays. An IBSS or
+mesh group key in hardware also seeds the pairwise counters of its peer.
+
+Check a group addressed frame against the counters of its key id alone.
+Leave the pairwise replay state of a wcid alone when a driver installs a
+group key on it. A station interface keeps its check by key id.
+
+mt76 then checks no group addressed frame on a wcid without group
+state. This covers every interface except a station, and a frame that
+a driver gives the wcid of the AP. It also checks no group addressed
+Management frame, which only mesh encrypts. mac80211 does not check
+these frames either: ieee80211_rx_h_decrypt() looks up no key for one
+with the IV stripped.
+
+Fixes: 30ce7f4456ae ("mt76: validate rx CCMP PN")
+Fixes: 7464b12b7d92 ("wifi: mt76: mt7996: rework mt7996_rx_get_wcid to support MLO")
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ mac80211.c | 27 +++++++++++++++------------
+ mt76.h     | 18 ++----------------
+ 2 files changed, 17 insertions(+), 28 deletions(-)
+
+diff --git a/mac80211.c b/mac80211.c
+index 22c66322..e7d25403 100644
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -1302,8 +1302,10 @@ void mt76_wcid_key_setup(struct mt76_dev *dev, struct mt76_wcid *wcid,
+ {
+ 	int i;
+ 
+-	if (key && !(key->flags & IEEE80211_KEY_FLAG_PAIRWISE))
++	if (key && !(key->flags & IEEE80211_KEY_FLAG_PAIRWISE)) {
+ 		mt76_wcid_group_key_setup(wcid, key);
++		return;
++	}
+ 
+ 	mt76_wcid_key_link_setup(wcid, key);
+ 	if (!key || !mt76_key_has_rx_pn(key))
+@@ -1426,7 +1428,6 @@ void mt76_check_ccmp_pn(struct sk_buff *skb)
+ 	struct mt76_wcid *wcid = status->wcid;
+ 	struct ieee80211_hdr *hdr;
+ 	int security_idx;
+-	bool group;
+ 	u8 *rx_pn;
+ 	int ret;
+ 
+@@ -1439,10 +1440,9 @@ void mt76_check_ccmp_pn(struct sk_buff *skb)
+ 	if (status->skip_pn_check)
+ 		return;
+ 
+-	if (!wcid)
++	if (!wcid || (!status->group && !wcid->rx_check_pn))
+ 		return;
+ 
+-	group = status->group && wcid->rx_group_pn;
+ 	security_idx = status->qos_ctl & IEEE80211_QOS_CTL_TID_MASK;
+ 	if (status->flag & RX_FLAG_8023)
+ 		goto skip_hdr_check;
+@@ -1458,9 +1458,11 @@ void mt76_check_ccmp_pn(struct sk_buff *skb)
+ 			return;
+ 	}
+ 
+-	/* group state has no counter for Management frames */
+-	if (ieee80211_is_mgmt(hdr->frame_control))
+-		group = false;
++	/* an encrypted group addressed Management frame is a mesh group
++	 * privacy Action frame, and a mesh vif keeps no group counters
++	 */
++	if (status->group && ieee80211_is_mgmt(hdr->frame_control))
++		return;
+ 
+ 	/* IEEE 802.11-2020, 12.5.3.4.4 "PN and replay detection" c):
+ 	 *
+@@ -1474,12 +1476,13 @@ void mt76_check_ccmp_pn(struct sk_buff *skb)
+ 
+ skip_hdr_check:
+ 	/* the links of an MLD peer share one PN space per pairwise key */
+-	if (group)
++	if (status->group) {
+ 		rx_pn = mt76_rx_group_pn(status, security_idx);
+-	else if (wcid->rx_check_pn)
+-		rx_pn = mt76_wcid_primary(wcid)->rx_key_pn[security_idx];
+-	else
+-		return;
++	} else {
++		struct mt76_wcid *pn_wcid = mt76_wcid_primary(wcid);
++
++		rx_pn = pn_wcid->rx_key_pn[security_idx];
++	}
+ 	if (!rx_pn)
+ 		return;
+ 
+diff --git a/mt76.h b/mt76.h
+index d78c0e00..cc3dc15b 100644
+--- a/mt76.h
++++ b/mt76.h
+@@ -1605,26 +1605,12 @@ mt76_key_has_rx_pn(struct ieee80211_key_conf *key)
+ 	}
+ }
+ 
+-static inline bool
+-mt76_key_is_bip(struct ieee80211_key_conf *key)
+-{
+-	switch (key->cipher) {
+-	case WLAN_CIPHER_SUITE_AES_CMAC:
+-	case WLAN_CIPHER_SUITE_BIP_CMAC_256:
+-	case WLAN_CIPHER_SUITE_BIP_GMAC_128:
+-	case WLAN_CIPHER_SUITE_BIP_GMAC_256:
+-		return true;
+-	default:
+-		return false;
+-	}
+-}
+-
+ static inline void
+ mt76_wcid_key_link_setup(struct mt76_wcid *wcid,
+ 			 struct ieee80211_key_conf *key)
+ {
+-	/* an IGTK or BIGTK shares the wcid of the GTK */
+-	if (key && mt76_key_is_bip(key))
++	/* the RX PN state of a group key is kept in the vif link */
++	if (key && !(key->flags & IEEE80211_KEY_FLAG_PAIRWISE))
+ 		return;
+ 
+ 	wcid->rx_check_pn = key && mt76_key_has_rx_pn(key);

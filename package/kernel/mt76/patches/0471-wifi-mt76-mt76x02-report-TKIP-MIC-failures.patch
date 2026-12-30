@@ -1,0 +1,107 @@
+From afdbc8b8cab5c3710a314a62a99f7c63b030aaf6 Mon Sep 17 00:00:00 2001
+From: Rosen Penev <rosenp@gmail.com>
+Date: Fri, 11 Dec 2026 20:55:20 -0800
+Subject: [PATCH] wifi: mt76: mt76x02: report TKIP MIC failures
+
+mt76x02_mac_process_rx() ignores the TKIP MIC error bit of the RX
+descriptor, unlike mt7603, mt7615 and later. Report it with
+RX_FLAG_MMIC_ERROR.
+
+That needs two more changes. The ICV and MIC error bits form a two bit
+cipher error code, and with both set it means that no valid key was
+found, not a MIC failure, so report a MIC failure only when the MIC
+error bit is set alone. And since commit e6db67fa871d ("wifi: mt76:
+ignore key disable commands"), mt76x02_set_key() leaves removed keys in
+the hardware, so that frames still queued with them don't go out
+unencrypted. A station's group key then stays in its shared key slot
+after the station leaves the network, and the hardware keeps decrypting
+the broadcast frames of the next network that use the same key index
+with it, even when the new group key is a software one (CCMP-256, GCMP)
+or sits at another index. With a stale TKIP group key, those frames come
+in with the MIC error bit set, and two of them would start TKIP
+countermeasures: the client disconnects and ignores the AP for 60
+seconds, on a network that doesn't use TKIP at all.
+
+A station never transmits with a group key other than a WEP key, so
+those can be removed from the hardware without that risk. Clear the
+shared key slot when a station interface's non-WEP group key is removed,
+and clear all shared key slots of an interface when it is removed, so
+that an AP's TKIP group key doesn't stay armed for the next interface
+that gets its index.
+
+With the IV stripped, mac80211 relies on the driver for MIC failures and
+skips its own check that drops frames an AP receives with a group key
+index. Any station that knows the group key could then send unicast
+frames with a group key index and a bad MIC to start countermeasures on
+the AP. The RX descriptor carries the key index, so don't report MIC
+failures for unicast frames with a non-zero key index.
+
+On an MT7612U client of a b43 AP, over WPA2 networks with TKIP, CCMP
+pairwise with a TKIP group key, CCMP-256, GCMP, GCMP-256 and CCMP in
+turn on the same interface, no MIC failures were reported, and pings
+went through both ways (TKIP loses a few percent with this b43 AP, with
+or without this change). The shared key mode register held the TKIP
+group key while associated, was cleared on disconnect, and GTK rekeys
+every 8 seconds caused no loss.
+
+Fixes: 7bc04215a66b ("mt76: add driver code for MT76x2e")
+Signed-off-by: Rosen Penev <rosenp@gmail.com>
+Link: https://patch.msgid.link/20261212045527.1437149-4-rosenp@gmail.com
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ mt76x02_mac.c  |  9 +++++++++
+ mt76x02_util.c | 14 ++++++++++++++
+ 2 files changed, 23 insertions(+)
+
+diff --git a/mt76x02_mac.c b/mt76x02_mac.c
+index 6bac1ea4..04996317 100644
+--- a/mt76x02_mac.c
++++ b/mt76x02_mac.c
+@@ -824,6 +824,15 @@ int mt76x02_mac_process_rx(struct mt76x02_dev *dev, struct sk_buff *skb,
+ 		status->flag |= RX_FLAG_IV_STRIPPED;
+ 	}
+ 
++	/*
++	 * ICVERR and MICERR both set mean that no key was found. A unicast
++	 * frame with a group key index is invalid, and with the IV stripped,
++	 * mac80211 can't drop it before it starts countermeasures.
++	 */
++	if ((rxinfo & (MT_RXINFO_ICVERR | MT_RXINFO_MICERR)) == MT_RXINFO_MICERR &&
++	    !(unicast && FIELD_GET(MT_RXWI_CTL_KEY_IDX, ctl)))
++		status->flag |= RX_FLAG_MMIC_ERROR;
++
+ 	wcid = FIELD_GET(MT_RXWI_CTL_WCID, ctl);
+ 	sta = mt76x02_rx_get_sta(&dev->mt76, wcid);
+ 	status->wcid = mt76x02_rx_get_sta_wcid(sta, unicast);
+diff --git a/mt76x02_util.c b/mt76x02_util.c
+index 448daa18..085a4b39 100644
+--- a/mt76x02_util.c
++++ b/mt76x02_util.c
+@@ -351,6 +351,11 @@ void mt76x02_remove_interface(struct ieee80211_hw *hw,
+ {
+ 	struct mt76x02_dev *dev = hw->priv;
+ 	struct mt76x02_vif *mvif = (struct mt76x02_vif *)vif->drv_priv;
++	int i;
++
++	/* mt76x02_set_key() leaves removed keys in the hardware */
++	for (i = 0; i < 4; i++)
++		mt76x02_mac_shared_key_setup(dev, mvif->idx, i, NULL);
+ 
+ 	dev->mt76.vif_mask &= ~BIT_ULL(mvif->idx);
+ 	rcu_assign_pointer(dev->mt76.wcid[mvif->group_wcid.idx], NULL);
+@@ -468,6 +473,15 @@ int mt76x02_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 			wcid->sw_iv = false;
+ 		}
+ 
++		/*
++		 * A station does not transmit with a non-WEP group key, so
++		 * no frame still queued can need it.
++		 */
++		if (!msta && vif->type == NL80211_IFTYPE_STATION &&
++		    key->cipher != WLAN_CIPHER_SUITE_WEP40 &&
++		    key->cipher != WLAN_CIPHER_SUITE_WEP104)
++			mt76x02_mac_shared_key_setup(dev, mvif->idx, idx, NULL);
++
+ 		return 0;
+ 	}
+ 

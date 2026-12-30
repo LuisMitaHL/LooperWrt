@@ -1,0 +1,117 @@
+From 99d0a0be06a7124c257afb0a1f2744d95438845c Mon Sep 17 00:00:00 2001
+From: Rosen Penev <rosenp@gmail.com>
+Date: Fri, 11 Dec 2026 20:55:25 -0800
+Subject: [PATCH] wifi: mt76: mt76x2u, mt76x0u: rebind the driver when resume
+ fails
+
+When the hardware init fails on resume, mt76x2u and mt76x0u free their
+USB queues with mt76u_queues_deinit(). The device stays registered with
+mac80211 though, which resumes it next and transmits, and the tx worker
+then dereferences the freed URB pointers:
+
+  mt76x2u 3-10:1.0: error: MCU resp evt:9 seq:1-0
+  Oops: general protection fault, kernel NULL pointer dereference 0x88
+  RIP: 0010:mt76u_tx_queue_skb+0xbe/0x1f0 [mt76_usb]
+   mt76_txq_schedule_pending_wcid+0x207/0x2c0 [mt76]
+   mt76_txq_schedule_pending+0x146/0x1c0 [mt76]
+   mt76_tx_worker+0x27/0x180 [mt76]
+
+Keep the queues and set needs_binding on the interface
+instead, like usb-serial does when it can't reset_resume. The USB core
+then unbinds the driver right after resuming the interfaces, which
+frees the queues while unregistering, before mac80211 resumes the
+device, and probes it again in the PM complete phase. A reset queued
+from the resume callback would instead race with the resume of the
+wiphy device: the reset's unbind takes the RTNL lock and then, in
+device_del(), the wiphy device lock, which the PM core holds while
+wiphy_resume() waits for the RTNL lock. Treat a bus hang during the
+init as a failure too, and have the control request timeout handler
+leave the device to the USB core during resume instead of queueing a
+reset: the reset would race with the wiphy resume the same way, and if
+it ran after the device was probed again, it would reset the new
+instance.
+
+Tested on an MT7612U AP with a connected client by making the init fail
+during a pm_test=devices suspend cycle: the driver was unbound right
+after the failed resume and probed again in the complete phase, with no
+oops or warning, and the new instance worked as an AP once hostapd was
+started on it again (cfg80211 stops APs on suspend without WoWLAN).
+With a control request timeout simulated during the resume instead, no
+reset was queued, the driver was unbound and probed once, and the new
+instance worked as an AP the same way. A timeout injected after a
+successful resume still reset the device. mt76x0u is not tested.
+
+Fixes: 9b2fd48d36e2 ("mt76x2u: run device cleanup routine if resume fails")
+Fixes: e30a655ef138 ("mt76x0: move mt76x0_init_hardware in mt76x0_register_device")
+Link: https://github.com/openwrt/mt76/issues/1121
+Signed-off-by: Rosen Penev <rosenp@gmail.com>
+Link: https://patch.msgid.link/20261212045527.1437149-9-rosenp@gmail.com
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ mt76x0/usb.c | 10 +++++++++-
+ mt76x2/usb.c | 10 +++++++++-
+ 2 files changed, 18 insertions(+), 2 deletions(-)
+
+diff --git a/mt76x0/usb.c b/mt76x0/usb.c
+index 90e5666c..06eaee3a 100644
+--- a/mt76x0/usb.c
++++ b/mt76x0/usb.c
+@@ -325,17 +325,25 @@ static int __maybe_unused mt76x0_resume(struct usb_interface *usb_intf)
+ 	struct mt76x02_dev *dev = usb_get_intfdata(usb_intf);
+ 	int ret;
+ 
++	set_bit(MT76_STATE_SUSPEND, &dev->mphy.state);
++
+ 	ret = mt76u_resume_rx(&dev->mt76);
+ 	if (ret < 0)
+ 		goto err;
+ 
+ 	ret = mt76x0u_init_hardware(dev, false);
++	if (!ret && atomic_read(&dev->mt76.bus_hung))
++		ret = -EIO;
+ 	if (ret)
+ 		goto err;
+ 
++	clear_bit(MT76_STATE_SUSPEND, &dev->mphy.state);
+ 	return 0;
+ err:
+-	mt76x0u_cleanup(dev);
++	/* mac80211 still resumes the device: keep the queues until unbind */
++	dev_err(dev->mt76.dev, "resume failed (%d), probing the device again\n",
++		ret);
++	usb_intf->needs_binding = 1;
+ 	return ret;
+ }
+ 
+diff --git a/mt76x2/usb.c b/mt76x2/usb.c
+index 459c4044..9f5cf73c 100644
+--- a/mt76x2/usb.c
++++ b/mt76x2/usb.c
+@@ -119,18 +119,26 @@ static int __maybe_unused mt76x2u_resume(struct usb_interface *intf)
+ 	struct mt76x02_dev *dev = usb_get_intfdata(intf);
+ 	int err;
+ 
++	set_bit(MT76_STATE_SUSPEND, &dev->mphy.state);
++
+ 	err = mt76u_resume_rx(&dev->mt76);
+ 	if (err < 0)
+ 		goto err;
+ 
+ 	err = mt76x2u_init_hardware(dev);
++	if (!err && atomic_read(&dev->mt76.bus_hung))
++		err = -EIO;
+ 	if (err < 0)
+ 		goto err;
+ 
++	clear_bit(MT76_STATE_SUSPEND, &dev->mphy.state);
+ 	return 0;
+ 
+ err:
+-	mt76x2u_cleanup(dev);
++	/* mac80211 still resumes the device: keep the queues until unbind */
++	dev_err(dev->mt76.dev, "resume failed (%d), probing the device again\n",
++		err);
++	intf->needs_binding = 1;
+ 	return err;
+ }
+ 

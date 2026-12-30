@@ -1,0 +1,76 @@
+From 9c63a35558595eb8bf93128848ff9084c6702933 Mon Sep 17 00:00:00 2001
+From: Felix Fietkau <nbd@nbd.name>
+Date: Wed, 18 Nov 2026 13:16:14 +0100
+Subject: [PATCH] wifi: mt76: mt76x02: check the RX PN of group addressed
+ frames
+
+mt76x02_rx_get_sta_wcid() gives a group addressed frame that names a
+peer the group wcid of the vif. All group keys of the vif share the
+per-TID counters of that wcid. Frames of a new GTK thus read as replays
+until their PN passes that of the old GTK. Of the mt76x02 drivers, only
+mt76x2 is affected, since mt76x02_set_key() refuses a group key on
+mt76x0.
+
+Check a group addressed frame against the counters of its key id. As on
+mt7615, a frame that names a wcid without a station gets that wcid,
+where it holds group state.
+
+Fixes: 30ce7f4456ae ("mt76: validate rx CCMP PN")
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ mt76x02_mac.c  | 6 ++++++
+ mt76x02_mac.h  | 1 +
+ mt76x02_util.c | 1 +
+ 3 files changed, 8 insertions(+)
+
+diff --git a/mt76x02_mac.c b/mt76x02_mac.c
+index 04996317..9b339183 100644
+--- a/mt76x02_mac.c
++++ b/mt76x02_mac.c
+@@ -833,9 +833,13 @@ int mt76x02_mac_process_rx(struct mt76x02_dev *dev, struct sk_buff *skb,
+ 	    !(unicast && FIELD_GET(MT_RXWI_CTL_KEY_IDX, ctl)))
+ 		status->flag |= RX_FLAG_MMIC_ERROR;
+ 
++	status->group = !unicast;
++
+ 	wcid = FIELD_GET(MT_RXWI_CTL_WCID, ctl);
+ 	sta = mt76x02_rx_get_sta(&dev->mt76, wcid);
+ 	status->wcid = mt76x02_rx_get_sta_wcid(sta, unicast);
++	if (!status->wcid && !unicast)
++		status->wcid = mt76_rx_group_wcid(mt76_wcid_ptr(dev, wcid));
+ 
+ 	len = FIELD_GET(MT_RXWI_CTL_MPDU_LEN, ctl);
+ 	pn_len = FIELD_GET(MT_RXINFO_PN_LEN, rxinfo);
+@@ -853,6 +857,8 @@ int mt76x02_mac_process_rx(struct mt76x02_dev *dev, struct sk_buff *skb,
+ 		status->iv[3] = data[4];
+ 		status->iv[4] = data[1];
+ 		status->iv[5] = data[0];
++		status->key_id = data[3] >> 6;
++		status->key_id = data[3] >> 6;
+ 
+ 		/*
+ 		 * Driver CCMP validation can't deal with fragments.
+diff --git a/mt76x02_mac.h b/mt76x02_mac.h
+index 778454ac..089e966a 100644
+--- a/mt76x02_mac.h
++++ b/mt76x02_mac.h
+@@ -28,6 +28,7 @@ struct mt76x02_tx_status {
+ 
+ struct mt76x02_vif {
+ 	struct mt76_wcid group_wcid; /* must be first */
++	struct mt76_rx_group_pn rx_group_pn;
+ 	u8 idx;
+ };
+ 
+diff --git a/mt76x02_util.c b/mt76x02_util.c
+index 085a4b39..d646452e 100644
+--- a/mt76x02_util.c
++++ b/mt76x02_util.c
+@@ -297,6 +297,7 @@ mt76x02_vif_init(struct mt76x02_dev *dev, struct ieee80211_vif *vif,
+ 	mvif->idx = idx;
+ 	mvif->group_wcid.idx = MT_VIF_WCID(idx);
+ 	mt76_wcid_init(&mvif->group_wcid, 0);
++	mt76_wcid_rx_group_pn_set(&mvif->group_wcid, vif, &mvif->rx_group_pn);
+ 
+ 	mtxq = (struct mt76_txq *)vif->txq->drv_priv;
+ 	rcu_assign_pointer(dev->mt76.wcid[MT_VIF_WCID(idx)], &mvif->group_wcid);

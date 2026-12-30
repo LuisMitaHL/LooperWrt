@@ -1,0 +1,171 @@
+From 7b128c9cb56bbd4354f8815612cf604fbbe642ea Mon Sep 17 00:00:00 2001
+From: Bryam Vargas <hexlabsecurity@proton.me>
+Date: Mon, 14 Dec 2026 11:56:21 -0500
+Subject: [PATCH] wifi: mt76: usb: do not unpoison RX URBs that were not
+ poisoned
+
+mt76u_resume_rx() unpoisons every RX URB, which is right only after
+mt76u_stop_rx() has poisoned them. When the suspend command to the chip
+fails, the mt7921u, mt7925u and mt7663u suspend callbacks return an
+error before they call mt76u_stop_rx(). For a system sleep, the USB
+core ignores that error, suspends the device and flushes its endpoints.
+On resume, unpoisoning takes the poison count of the main queue's URBs
+to -1. usb_submit_urb() then refuses them with -EPERM, so
+mt76u_resume_rx() returns at that point. A chip reset leaves the count
+at -1 again, so RX stays dead until the driver is bound again. Two
+stops before one resume leave the count at 1, with the same result.
+The second stop also parks a worker that is already parked, and
+kthread_park() warns about that. A resume that fails on the main queue
+has the same result for the MCU queue: it returns before it unpoisons
+the MCU queue.
+
+With no stop before it, mt76u_resume_rx() also sets up the RX retry
+timer while it may be pending.
+
+Track whether RX is stopped, under a mutex: the PM callbacks, the reset
+work and the init work all stop and resume RX, and a failed suspend of
+mt7921u or mt7925u queues a reset. mt76u_stop_rx() does nothing when RX
+is already stopped. mt76u_resume_rx() first stops RX if it is not
+stopped yet, which also shuts the timer down. It unpoisons every queue
+before it submits any. When a submit fails, it leaves RX stopped again
+for the next resume.
+
+Fixes: 1d54bc27165d ("mt76: mt76u: resume all rx queue in mt76u_resume_rx")
+Fixes: d0846f0867f3 ("mt76: mt7663u: introduce suspend/resume to mt7663u")
+Fixes: df3e4143ba8a ("mt76: mt7921u: add suspend/resume support")
+Fixes: c948b5da6bbe ("wifi: mt76: mt7925: add Mediatek Wi-Fi7 driver for mt7925 chips")
+Fixes: 9812070fea25 ("wifi: mt76: usb: retry a refused RX submit from a timer")
+Cc: stable@vger.kernel.org # 7.3.x
+Signed-off-by: Bryam Vargas <hexlabsecurity@proton.me>
+Link: https://patch.msgid.link/20261214-b4-disp-1d84e865-v1-1-268c582a7712@proton.me
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ mt76.h |  2 ++
+ usb.c  | 59 +++++++++++++++++++++++++++++++++++++++++++++++++---------
+ 2 files changed, 52 insertions(+), 9 deletions(-)
+
+diff --git a/mt76.h b/mt76.h
+index 372974a0..805969b0 100644
+--- a/mt76.h
++++ b/mt76.h
+@@ -697,6 +697,8 @@ struct mt76_usb {
+ 	struct mt76_worker status_worker;
+ 	struct mt76_worker rx_worker;
+ 	struct timer_list rx_retry;
++	struct mutex rx_mutex;	/* RX stop and resume; protects rx_stopped */
++	bool rx_stopped;
+ 
+ 	struct work_struct stat_work;
+ 
+diff --git a/usb.c b/usb.c
+index ac7ef292..e53c8ccb 100644
+--- a/usb.c
++++ b/usb.c
+@@ -686,7 +686,7 @@ mt76u_requeue_rx_entry(struct mt76_dev *dev, struct mt76_queue *q,
+ {
+ 	unsigned long flags;
+ 
+-	/* -EPERM: poisoned by mt76u_stop_rx(); -ENODEV: the device is gone */
++	/* -EPERM: the URB is poisoned; -ENODEV: the device is gone */
+ 	if (err != -EPERM && err != -ENODEV)
+ 		dev_err_ratelimited(dev->dev, "rx urb submit failed: %d\n",
+ 				    err);
+@@ -823,11 +823,14 @@ static void mt76u_free_rx(struct mt76_dev *dev)
+ 		mt76u_free_rx_queue(dev, &dev->q_rx[i]);
+ }
+ 
+-void mt76u_stop_rx(struct mt76_dev *dev)
++/* Poison every RX URB, shut the retry timer down, then wait for any poll
++ * they may have started
++ */
++static void mt76u_poison_rx(struct mt76_dev *dev)
+ {
+ 	int i;
+ 
+-	mt76_worker_disable(&dev->usb.rx_worker);
++	lockdep_assert_held(&dev->usb.rx_mutex);
+ 
+ 	mt76_for_each_q_rx(dev, i) {
+ 		struct mt76_queue *q = &dev->q_rx[i];
+@@ -842,30 +845,67 @@ void mt76u_stop_rx(struct mt76_dev *dev)
+ 	 */
+ 	timer_shutdown_sync(&dev->usb.rx_retry);
+ }
++
++static void __mt76u_stop_rx(struct mt76_dev *dev)
++{
++	if (dev->usb.rx_stopped)
++		return;
++
++	mt76_worker_disable(&dev->usb.rx_worker);
++	mt76u_poison_rx(dev);
++	dev->usb.rx_stopped = true;
++}
++
++void mt76u_stop_rx(struct mt76_dev *dev)
++{
++	mutex_lock(&dev->usb.rx_mutex);
++	__mt76u_stop_rx(dev);
++	mutex_unlock(&dev->usb.rx_mutex);
++}
+ EXPORT_SYMBOL_GPL(mt76u_stop_rx);
+ 
+ int mt76u_resume_rx(struct mt76_dev *dev)
+ {
+-	int i;
++	int i, err = 0;
+ 
+-	/* mt76u_stop_rx() shut the timer down */
++	mutex_lock(&dev->usb.rx_mutex);
++
++	/* RX is not always stopped here: after a failed suspend, the USB core
++	 * has flushed the URBs with no stop before it, and the reset work may
++	 * have resumed RX since. Stop it, so that every URB is poisoned once
++	 * and goes out again below.
++	 */
++	__mt76u_stop_rx(dev);
++
++	/* The timer is shut down here */
+ 	timer_setup(&dev->usb.rx_retry, mt76u_rx_retry, 0);
+ 
++	/* Unpoison every queue first, so that a failed submit leaves the
++	 * poison counts equal
++	 */
+ 	mt76_for_each_q_rx(dev, i) {
+ 		struct mt76_queue *q = &dev->q_rx[i];
+-		int err, j;
++		int j;
+ 
+ 		for (j = 0; j < q->ndesc; j++)
+ 			usb_unpoison_urb(q->entry[j].urb);
++	}
+ 
++	mt76_for_each_q_rx(dev, i) {
+ 		err = mt76u_submit_rx_buffers(dev, i);
+-		if (err < 0)
+-			return err;
++		if (err < 0) {
++			/* Leave RX stopped for the next resume */
++			mt76u_poison_rx(dev);
++			goto out;
++		}
+ 	}
+ 
++	dev->usb.rx_stopped = false;
+ 	mt76_worker_enable(&dev->usb.rx_worker);
++out:
++	mutex_unlock(&dev->usb.rx_mutex);
+ 
+-	return 0;
++	return err;
+ }
+ EXPORT_SYMBOL_GPL(mt76u_resume_rx);
+ 
+@@ -1193,6 +1233,7 @@ int __mt76u_init(struct mt76_dev *dev, struct usb_interface *intf,
+ 
+ 	INIT_WORK(&usb->stat_work, mt76u_tx_status_data);
+ 	timer_setup(&usb->rx_retry, mt76u_rx_retry, 0);
++	mutex_init(&usb->rx_mutex);
+ 
+ 	usb->data_len = usb_maxpacket(udev, usb_sndctrlpipe(udev, 0));
+ 	if (usb->data_len < 32)

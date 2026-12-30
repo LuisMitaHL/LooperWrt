@@ -1,0 +1,120 @@
+From 1d2a0bf8e6a5005f529cf0840ea00d0ecdea9a47 Mon Sep 17 00:00:00 2001
+From: Felix Fietkau <nbd@nbd.name>
+Date: Tue, 1 Dec 2026 00:41:44 +0100
+Subject: [PATCH] wifi: mt76: mt7915: report a temperature below zero
+
+mt7915_mcu_parse_response() returns the value of the THERMAL_CTRL answer
+as the result of the command, so mt7915_mcu_get_temperature() returns
+the temperature in the same int as an error code. The firmware reports
+a signed value, so temp1_input and the thermal zone fail below zero
+degrees Celsius with an unrelated error code. At -11 degrees the value
+is -EAGAIN: the wait loop takes the answer for a stale one, times out
+and triggers a full reset.
+
+Return the temperature through a pointer and print it as a signed value
+in temp1_input.
+
+Fixes: e57b7901469f ("mt76: add mac80211 driver for MT7915 PCIe-based chipsets")
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ mt7915/init.c   |  9 +++++----
+ mt7915/mcu.c    | 31 ++++++++++++++++++++++---------
+ mt7915/mt7915.h |  2 +-
+ 3 files changed, 28 insertions(+), 14 deletions(-)
+
+diff --git a/mt7915/init.c b/mt7915/init.c
+index a2eb75d4..208cf3e9 100644
+--- a/mt7915/init.c
++++ b/mt7915/init.c
+@@ -50,16 +50,17 @@ static ssize_t mt7915_thermal_temp_show(struct device *dev,
+ 	struct mt7915_phy *phy = dev_get_drvdata(dev);
+ 	int i = to_sensor_dev_attr(attr)->index;
+ 	int temperature;
++	int ret;
+ 
+ 	switch (i) {
+ 	case 0:
+ 		mutex_lock(&phy->dev->mt76.mutex);
+-		temperature = mt7915_mcu_get_temperature(phy);
++		ret = mt7915_mcu_get_temperature(phy, &temperature);
+ 		mutex_unlock(&phy->dev->mt76.mutex);
+-		if (temperature < 0)
+-			return temperature;
++		if (ret)
++			return ret;
+ 		/* display in millidegree celcius */
+-		return sprintf(buf, "%u\n", temperature * 1000);
++		return sprintf(buf, "%d\n", temperature * 1000);
+ 	case 1:
+ 	case 2:
+ 		return sprintf(buf, "%u\n",
+diff --git a/mt7915/mcu.c b/mt7915/mcu.c
+index 00086d61..63f8f100 100644
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -189,12 +189,6 @@ mt7915_mcu_parse_response(struct mt76_dev *mdev, int cmd,
+ 	if (cmd == MCU_CMD(PATCH_SEM_CONTROL)) {
+ 		skb_pull(skb, sizeof(*rxd) - 4);
+ 		ret = *skb->data;
+-	} else if (cmd == MCU_EXT_CMD(THERMAL_CTRL)) {
+-		if (skb->len < sizeof(*rxd) + 4 + sizeof(__le32))
+-			return -EINVAL;
+-
+-		skb_pull(skb, sizeof(*rxd) + 4);
+-		ret = le32_to_cpu(*(__le32 *)skb->data);
+ 	} else {
+ 		skb_pull(skb, sizeof(struct mt76_connac2_mcu_rxd));
+ 	}
+@@ -3348,7 +3342,7 @@ out:
+ 	return 0;
+ }
+ 
+-int mt7915_mcu_get_temperature(struct mt7915_phy *phy)
++int mt7915_mcu_get_temperature(struct mt7915_phy *phy, int *temp)
+ {
+ 	struct mt7915_dev *dev = phy->dev;
+ 	struct {
+@@ -3360,9 +3354,28 @@ int mt7915_mcu_get_temperature(struct mt7915_phy *phy)
+ 		.ctrl_id = THERMAL_SENSOR_TEMP_QUERY,
+ 		.band_idx = phy->mt76->band_idx,
+ 	};
++	struct {
++		u8 rsv[4];
++		__le32 temperature;
++	} __packed * res;
++	struct sk_buff *skb;
++	int ret;
++
++	ret = mt76_mcu_send_and_get_msg(&dev->mt76, MCU_EXT_CMD(THERMAL_CTRL) |
++					MT76_MCU_CMD_READ, &req, sizeof(req),
++					true, &skb);
++	if (ret)
++		return ret;
++	if (skb->len < sizeof(*res)) {
++		dev_kfree_skb(skb);
++		return -EINVAL;
++	}
++
++	res = (void *)skb->data;
++	*temp = (s32)le32_to_cpu(res->temperature);
++	dev_kfree_skb(skb);
+ 
+-	return mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(THERMAL_CTRL) |
+-				 MT76_MCU_CMD_READ, &req, sizeof(req), true);
++	return 0;
+ }
+ 
+ int mt7915_mcu_set_thermal_throttling(struct mt7915_phy *phy, u8 state)
+diff --git a/mt7915/mt7915.h b/mt7915/mt7915.h
+index 4f430c98..fc6355e4 100644
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -557,7 +557,7 @@ int mt7915_mcu_set_muru_ctrl(struct mt7915_dev *dev, u32 cmd, u32 val);
+ int mt7915_mcu_apply_group_cal(struct mt7915_dev *dev);
+ int mt7915_mcu_apply_tx_dpd(struct mt7915_phy *phy);
+ int mt7915_mcu_get_chan_mib_info(struct mt7915_phy *phy, bool chan_switch);
+-int mt7915_mcu_get_temperature(struct mt7915_phy *phy);
++int mt7915_mcu_get_temperature(struct mt7915_phy *phy, int *temp);
+ int mt7915_mcu_set_thermal_throttling(struct mt7915_phy *phy, u8 state);
+ int mt7915_mcu_set_thermal_protect(struct mt7915_phy *phy);
+ int mt7915_mcu_get_rx_rate(struct mt7915_phy *phy, struct ieee80211_vif *vif,

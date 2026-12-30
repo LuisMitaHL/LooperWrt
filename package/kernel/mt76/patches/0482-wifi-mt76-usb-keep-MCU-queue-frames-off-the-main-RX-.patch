@@ -1,0 +1,69 @@
+From b61c2e4e3102c581e43bbb996dd417d075923313 Mon Sep 17 00:00:00 2001
+From: Bryam Vargas <hexlabsecurity@proton.me>
+Date: Mon, 14 Dec 2026 11:57:24 -0500
+Subject: [PATCH] wifi: mt76: usb: keep MCU queue frames off the main RX list
+
+The main RX queue is now run by a threaded NAPI and the MCU RX queue
+by the rx worker, but mt76u_process_rx_entry() still hands every frame
+to the driver as a main-queue frame. When the driver passes a frame
+from the MCU endpoint on to mt76_rx(), the rx worker adds it to
+rx_skb[MT_RXQ_MAIN] while the NAPI thread takes frames off that list
+in mt76_rx_poll_complete(). The two share no lock. The frame also
+stays on that list until the next poll of the main queue, past the end
+of the RCU section in which its wcid was looked up. Before the
+threaded NAPI, it stayed there until the next run of the rx worker.
+
+Hand each frame to the driver with the id of its own queue, and deliver
+the frames on the MCU queue's list from the rx worker.
+
+Fixes: 5323d3e50c20 ("wifi: mt76: mt76u: use a threaded NAPI for the RX path")
+Fixes: 44e8f8efd926 ("mt76: mt76u: loop over all possible rx queues in mt76u_rx_tasklet")
+Cc: stable@vger.kernel.org # 7.3.x
+Signed-off-by: Bryam Vargas <hexlabsecurity@proton.me>
+Link: https://patch.msgid.link/20261214-b4-disp-c4227468-v1-1-f1c97e5d19e4@proton.me
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ usb.c | 15 ++++++++-------
+ 1 file changed, 8 insertions(+), 7 deletions(-)
+
+diff --git a/usb.c b/usb.c
+index eefbd658..20f15b25 100644
+--- a/usb.c
++++ b/usb.c
+@@ -619,7 +619,7 @@ mt76u_process_rx_entry(struct mt76_dev *dev, struct mt76_queue *q,
+ 	mt76u_rx_set_bufs(q, urb, bufs, nsgs);
+ 
+ 	skb_mark_for_recycle(skb);
+-	dev->drv->rx_skb(dev, MT_RXQ_MAIN, skb, NULL);
++	dev->drv->rx_skb(dev, q - dev->q_rx, skb, NULL);
+ }
+ 
+ static void mt76u_complete_rx(struct urb *urb)
+@@ -741,11 +741,6 @@ mt76u_process_rx_queue(struct mt76_dev *dev, struct mt76_queue *q)
+ 		}
+ 		dev->usb.rx_retry_delay[qid] = 0;
+ 	}
+-	if (qid == MT_RXQ_MAIN) {
+-		local_bh_disable();
+-		mt76_rx_poll_complete(dev, MT_RXQ_MAIN, NULL);
+-		local_bh_enable();
+-	}
+ }
+ 
+ static void mt76u_rx_worker(struct mt76_worker *w)
+@@ -755,8 +750,14 @@ static void mt76u_rx_worker(struct mt76_worker *w)
+ 	int i;
+ 
+ 	rcu_read_lock();
+-	mt76_for_each_q_rx(dev, i)
++	mt76_for_each_q_rx(dev, i) {
+ 		mt76u_process_rx_queue(dev, &dev->q_rx[i]);
++
++		/* Deliver frames from the queue just processed */
++		local_bh_disable();
++		mt76_rx_poll_complete(dev, i, NULL);
++		local_bh_enable();
++	}
+ 	rcu_read_unlock();
+ }
+ 
